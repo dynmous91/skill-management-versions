@@ -1,0 +1,15 @@
+{
+  "name": "svm",
+  "version": "0.1.0",
+  "description": "Explains which skill versions a project selected, what is applied, and what would change. Read-only.",
+  "keywords": ["skills", "versions"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "SVM",
+    "shortDescription": "Inspect skill versions in this project",
+    "category": "Productivity",
+    "capabilities": ["Read"],
+    "defaultPrompt": ["Which skill versions is this project using?"]
+  }
+}
