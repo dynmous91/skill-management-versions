@@ -1,5 +1,7 @@
 # SVM | Product analysis and decisions
 
+> **Historical proposal**, written before development and kept as it was. The tool now exists: see the [README](../README.md) for how it works, and the [evidence and known deviations](../docs/stabilization-evidence.md).
+
 **Review A · Draft 0.1 · 29 December 2026**  
 Owner of product decisions — Ari. Scope confirmed — local CLI with a Codex plugin first, other agents later. SVM is a working name. No implementation, installation or runtime test has taken place.
 

@@ -26,20 +26,24 @@ impl Code {
     }
 }
 
+const FULL: &str = "free some disk space, then retry";
+
 #[derive(Debug)]
 pub struct Fail {
     pub code: Code,
     pub msg: String,
     pub hint: Option<String>,
     /// Review text shown before the message (inventory, diff).
-    pub preview: Option<String>,
+    pub preview: Option<Box<str>>,
     pub data: Value,
+    /// Operation to look up with svm diagnostics.
+    pub op: Option<Box<str>>,
 }
 
 pub type Res<T> = Result<T, Fail>;
 
 pub fn fail(code: Code, msg: impl Into<String>) -> Fail {
-    Fail { code, msg: msg.into(), hint: None, preview: None, data: Value::Null }
+    Fail { code, msg: msg.into(), hint: None, preview: None, data: Value::Null, op: None }
 }
 
 impl Fail {
@@ -48,7 +52,7 @@ impl Fail {
         self
     }
     pub fn preview(mut self, p: impl Into<String>) -> Self {
-        self.preview = Some(p.into());
+        self.preview = Some(p.into().into());
         self
     }
     pub fn data(mut self, d: Value) -> Self {
@@ -59,12 +63,24 @@ impl Fail {
 
 impl From<std::io::Error> for Fail {
     fn from(e: std::io::Error) -> Self {
-        fail(Code::Io, e.to_string())
+        let f = fail(Code::Io, e.to_string());
+        if e.kind() == std::io::ErrorKind::StorageFull {
+            return f.hint(FULL);
+        }
+        f
     }
 }
 impl From<rusqlite::Error> for Fail {
     fn from(e: rusqlite::Error) -> Self {
-        fail(Code::Io, format!("catalog: {e}"))
+        use rusqlite::ErrorCode::*;
+        let f = fail(Code::Io, format!("catalog: {e}"));
+        match e.sqlite_error_code() {
+            Some(DiskFull) => f.hint(FULL),
+            Some(NotADatabase | DatabaseCorrupt) => f.hint(
+                "the catalog file is damaged and was left as it is; point SVM_HOME at a folder made by svm backup, or restore a copy from ~/.svm/backups",
+            ),
+            _ => f,
+        }
     }
 }
 impl From<serde_json::Error> for Fail {

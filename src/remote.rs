@@ -51,6 +51,15 @@ pub fn check_url(u: &Url) -> Res<()> {
     if u.scheme() != "https" {
         return Err(fail(Code::Invalid, "only https:// addresses are accepted"));
     }
+    // Names are checked by the resolver. An address written as a number never needs one.
+    let literal = match u.host() {
+        Some(url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
+        Some(url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
+        _ => None,
+    };
+    if literal.is_some_and(|a| !is_public(a)) {
+        return Err(fail(Code::Invalid, NOT_PUBLIC));
+    }
     if !u.username().is_empty() || u.password().is_some() {
         return Err(fail(Code::Invalid, "the address contains credentials").hint("remove them; only public sources are supported"));
     }
@@ -77,6 +86,50 @@ struct Body {
     html: bool,
 }
 
+/// One answer from a server, before redirects are followed.
+struct Reply {
+    status: u16,
+    location: Option<String>,
+    html: bool,
+    body: Box<dyn Read>,
+}
+
+/// Saved answers used instead of the network, one file per address: a JSON line, then the body.
+/// Everything above a single request still runs. Release builds do not contain this switch.
+#[cfg(debug_assertions)]
+fn saved(url: &Url) -> Option<Reply> {
+    let dir = std::env::var_os("SVM_TEST_FIXTURES")?;
+    let b = std::fs::read(std::path::Path::new(&dir).join(tree::sha(url.as_str().as_bytes()))).unwrap_or_else(|_| b"{\"status\":404}\n".to_vec());
+    let end = b.iter().position(|c| *c == b'\n').unwrap();
+    let h: serde_json::Value = serde_json::from_slice(&b[..end]).unwrap();
+    Some(Reply {
+        status: h["status"].as_u64().unwrap() as u16,
+        location: h["location"].as_str().map(str::to_owned),
+        html: h["type"].as_str().is_some_and(|t| t.contains("html")),
+        body: Box::new(std::io::Cursor::new(b[end + 1..].to_vec())),
+    })
+}
+
+/// Read one address without following redirects. The error says why no server answered.
+fn request(agent: &ureq::Agent, url: &Url, accept: &str) -> Result<Reply, String> {
+    #[cfg(debug_assertions)]
+    if let Some(r) = saved(url) {
+        return Ok(r);
+    }
+    match agent.get(url.as_str()).set("Accept", accept).call() {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(Reply {
+            status: r.status(),
+            location: r.header("Location").map(str::to_owned),
+            html: r.content_type().contains("html"),
+            body: Box::new(r.into_reader()),
+        }),
+        Err(ureq::Error::Transport(t)) if t.to_string().contains(NOT_PUBLIC) => Err(NOT_PUBLIC.into()),
+        Err(ureq::Error::Transport(t)) => Err(t.message().unwrap_or("connection failed").to_owned()),
+    }
+}
+
+const NOT_PUBLIC: &str = "destination is not a public address";
+
 fn get(start: &str, accept: &str, max: u64) -> Res<Body> {
     let mut url = Url::parse(start).map_err(|_| fail(Code::Invalid, "not a valid address"))?;
     let allow_loopback = test_base().is_some();
@@ -89,7 +142,7 @@ fn get(start: &str, accept: &str, max: u64) -> Res<Body> {
         .resolver(move |host: &str| -> std::io::Result<Vec<SocketAddr>> {
             let v: Vec<_> = host.to_socket_addrs()?.filter(|a| is_public(a.ip()) || allow_loopback && a.ip().is_loopback()).collect();
             if v.is_empty() {
-                return Err(std::io::Error::other("destination is not a public address"));
+                return Err(std::io::Error::other(NOT_PUBLIC));
             }
             Ok(v)
         })
@@ -97,34 +150,29 @@ fn get(start: &str, accept: &str, max: u64) -> Res<Body> {
     let mut tries = 0;
     for _ in 0..12 {
         check_url(&url)?;
-        match agent.get(url.as_str()).set("Accept", accept).call() {
-            Ok(r) if (300..400).contains(&r.status()) => {
-                let to = r.header("Location").and_then(|l| url.join(l).ok());
+        match request(&agent, &url, accept) {
+            Ok(r) if (300..400).contains(&r.status) => {
+                let to = r.location.and_then(|l| url.join(&l).ok());
                 url = to.ok_or_else(|| fail(Code::Io, format!("{} sent an invalid redirect", shown(&url))))?;
             }
-            Ok(r) => {
-                let html = r.content_type().contains("html");
+            Ok(r) if r.status < 400 => {
                 let mut bytes = vec![];
-                r.into_reader().take(max + 1).read_to_end(&mut bytes)?;
+                r.body.take(max + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > max {
                     return Err(fail(Code::Invalid, format!("{} is larger than {max} bytes", shown(&url))));
                 }
-                return Ok(Body { bytes, url, html });
+                return Ok(Body { bytes, url, html: r.html });
             }
-            Err(ureq::Error::Status(c, _)) if c < 500 || tries >= 2 => {
-                let hint = if c == 403 || c == 429 {
+            Ok(r) if r.status < 500 || tries >= 2 => {
+                let hint = if r.status == 403 || r.status == 429 {
                     "the server is limiting requests; try again later"
                 } else {
                     "check the address, path and ref; private sources are not supported"
                 };
-                return Err(fail(Code::Io, format!("{} answered with status {c}", shown(&url))).hint(hint));
+                return Err(fail(Code::Io, format!("{} answered with status {}", shown(&url), r.status)).hint(hint));
             }
-            Err(ureq::Error::Transport(t)) if tries >= 2 || t.to_string().contains("not a public address") => {
-                let why = t.message().unwrap_or("connection failed").to_owned();
-                let why = if t.to_string().contains("not a public address") { "destination is not a public address".into() } else { why };
-                return Err(fail(Code::Io, format!("could not read {}: {why}", shown(&url))));
-            }
-            Err(_) => {
+            Err(why) if tries >= 2 || why == NOT_PUBLIC => return Err(fail(Code::Io, format!("could not read {}: {why}", shown(&url)))),
+            _ => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(200 << tries));
             }
@@ -307,7 +355,9 @@ mod tests {
     }
 
     #[test]
-    fn literal_private_hosts_are_refused_by_the_resolver() {
+    fn private_hosts_are_refused() {
+        // A name is refused by the resolver, a number before that.
+        assert!(get("https://localhost:1/x", "*/*", 10).err().unwrap().msg.contains("not a public address"));
         let e = get("https://127.0.0.1:1/x", "*/*", 10).err().unwrap();
         assert!(e.msg.contains("not a public address"), "{}", e.msg);
     }

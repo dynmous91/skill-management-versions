@@ -41,7 +41,56 @@ const MIGRATIONS: &[&str] = &[
      DROP TABLE observations;
      CREATE TABLE observations(project_id TEXT NOT NULL, adapter TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL,
        client TEXT NOT NULL, copies INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY(project_id, adapter, name));",
+    // Activity belongs to a project, not to a folder name. Older events are attributed only when the generation they
+    // describe is still on record for that project, with the same kind and time. The rest stay without an owner.
+    "ALTER TABLE events ADD COLUMN project_id TEXT;
+     ALTER TABLE events ADD COLUMN agent TEXT;
+     CREATE INDEX events_by_project ON events(project_id, at);
+     UPDATE events SET (project_id, agent) = (
+       SELECT g.project_id, CASE g.adapter WHEN 'codex-1' THEN 'codex' WHEN 'claude-1' THEN 'claude' END
+       FROM generations g JOIN projects p ON p.id = g.project_id
+       WHERE events.id = g.project_id || '-' || g.n || '-' || substr(events.id, length(g.project_id || '-' || g.n) + 2)
+         AND g.kind = events.operation AND abs(strftime('%s', events.at) - strftime('%s', g.created)) <= 5);",
+    "CREATE TABLE diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, at TEXT NOT NULL,
+       operation TEXT NOT NULL, stage TEXT NOT NULL, project_id TEXT NOT NULL, agent TEXT, skill TEXT, version TEXT,
+       plan_id TEXT, duration_ms INTEGER, status TEXT NOT NULL, error TEXT);
+     CREATE INDEX diagnostics_by_operation ON diagnostics(operation_id);",
 ];
+
+/// Copy a catalog and make sure the copy opens before giving it its final name.
+pub fn copy_db(db: &Connection, to: &Path) -> Res<()> {
+    let tmp = to.with_extension("partial");
+    let r = (|| -> Res<()> {
+        crate::fault::space()?;
+        db.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+        let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        let copy = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if check != "ok" || version(&copy)? != version(db)? {
+            return Err(fail(Code::Io, "the copy of the catalog failed verification"));
+        }
+        fs::File::open(&tmp)?.sync_all()?;
+        Ok(fs::rename(&tmp, to)?)
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// One optional activity record.
+pub struct Event<'a> {
+    /// Derived from the operation where possible, so one action is counted once.
+    pub id: String,
+    pub op: &'a str,
+    pub skill: &'a str,
+    pub version: &'a str,
+    pub project_id: &'a str,
+    /// Folder name, for display only. Different projects can share it.
+    pub project: &'a str,
+    pub agent: Option<crate::agent::Agent>,
+    pub evidence: &'a str,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
@@ -176,13 +225,16 @@ impl Store {
         if v < MIGRATIONS.len() {
             if v > 0 {
                 let to = home.join("backups").join(format!("catalog-schema{v}-{}.sqlite", Uuid::new_v4().simple()));
-                db.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
+                copy_db(&db, &to)?;
+                crate::fault::point();
             }
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Another process may have migrated while this one waited for the write lock.
             let v: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             for m in MIGRATIONS.iter().skip(v) {
+                crate::fault::space()?;
                 tx.execute_batch(m)?;
+                crate::fault::point();
             }
             tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
             tx.commit()?;
@@ -492,11 +544,13 @@ impl Store {
         self.config().ok().and_then(|c| c["activity"].as_bool()).unwrap_or(false)
     }
 
-    /// `id` is derived from the operation where possible, so one action is counted once.
-    pub fn record(&self, id: &str, op: &str, skill: Option<&str>, version: Option<&str>, project: Option<&str>, evidence: &str) -> Res<()> {
+    pub fn record(&self, e: &Event) -> Res<()> {
         if self.recording() {
             let now = self.now()?;
-            self.db.execute("INSERT OR IGNORE INTO events VALUES(?1,?2,?3,?4,?5,?6,'success',?7)", params![id, now, op, skill, version, project, evidence])?;
+            self.db.execute(
+                "INSERT OR IGNORE INTO events(id,at,operation,skill,version,project,result,evidence,project_id,agent) VALUES(?1,?2,?3,?4,?5,?6,'success',?7,?8,?9)",
+                params![e.id, now, e.op, e.skill, e.version, e.project, e.evidence, e.project_id, e.agent.map(|a| a.key())],
+            )?;
         }
         Ok(())
     }
@@ -530,6 +584,39 @@ mod tests {
         assert_eq!(a, "codex-1");
         assert_eq!(fs::read_dir(home.join("backups")).unwrap().count(), 1);
         assert!(Store::open_read_only(&home).is_ok());
+    }
+
+    #[test]
+    fn older_events_get_an_owner_only_when_it_is_provable() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        Store::create_at_version(&home, 3);
+        let (a, b) = ("pj_aaaaaaaaaaaaaaaa", "pj_bbbbbbbbbbbbbbbb");
+        let db = Connection::open(home.join("catalog.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO projects VALUES('{a}','/x/backend','backend');
+             INSERT INTO generations VALUES('{a}',1,'apply','','','','2026-01-01T00:00:00Z','claude-1');
+             INSERT INTO generations VALUES('{a}',2,'apply','','','','2026-01-02T00:00:00Z','codex-1');
+             INSERT INTO generations VALUES('{b}',1,'apply','','','','2026-01-01T00:00:00Z','codex-1');
+             INSERT INTO events VALUES('{a}-1-demo','2026-01-01T00:00:01Z','apply','demo','v1','backend','success','');
+             INSERT INTO events VALUES('{a}-2-demo','2025-06-01T00:00:00Z','apply','demo','v1','backend','success','');
+             INSERT INTO events VALUES('{b}-1-demo','2026-01-01T00:00:00Z','apply','demo','v1','backend','success','');
+             INSERT INTO events VALUES('ev_1','2026-01-01T00:00:00Z','select','demo','v1','backend','success','');"
+        ))
+        .unwrap();
+        drop(db);
+        let s = Store::open(&home).unwrap();
+        let rows: Vec<(String, Option<String>, Option<String>)> =
+            s.db.prepare("SELECT id,project_id,agent FROM events ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        // Kept in full; a reused path, an unregistered project and a bare selection prove nothing.
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[0].1.as_deref(), rows[0].2.as_deref()), (Some(a), Some("claude")));
+        assert!(rows[1..].iter().all(|r| r.1.is_none() && r.2.is_none()), "{rows:?}");
     }
 
     #[test]

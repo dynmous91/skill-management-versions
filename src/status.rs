@@ -72,8 +72,15 @@ fn agent_status(s: &Store, p: &Project, a: Agent, alias: &str, version: Option<&
     } else {
         "nothing".into()
     };
+    // Tells a version that was never applied from one that was rolled back.
+    let last: Option<(String, String)> =
+        s.db.query_row("SELECT kind,created FROM generations WHERE project_id=?1 AND adapter=?2 ORDER BY n DESC LIMIT 1", [p.id.as_str(), a.adapter()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
     Ok(json!({
         "agent": a,
+        "last_change": last.map(|(kind, at)| json!({"kind": kind, "at": at})),
         "applied": {"version": owned.as_ref().map(|d| &d.version), "digest": owned.as_ref().map(|d| &d.digest),
             "path": owned.as_ref().map(|d| format!("{}/{}", a.skills(), d.name)), "state": state},
         "next": if pending == "nothing" { String::new() } else { format!("svm plan --agent {}", a.key()) },
@@ -216,8 +223,11 @@ pub fn text(v: &Value, explain: bool) -> String {
                 t(&app["state"]),
                 t(&a["pending"])
             ));
+            if a["last_change"]["kind"] == "rollback" && a["pending"] != "nothing" {
+                out.push_str(&format!("              rolled back at {}; the selection was kept\n", t(&a["last_change"]["at"])));
+            }
             if o["overridden_by"].is_string() {
-                out.push_str(&format!("              OVERRIDDEN by your personal skill {}\n", t(&o["overridden_by"])));
+                out.push_str(&format!("              OVERRIDDEN by the skill {}\n", t(&o["overridden_by"])));
             }
             if a["next"] != "" {
                 out.push_str(&format!("              next: {}\n", t(&a["next"])));
@@ -236,15 +246,17 @@ pub fn text(v: &Value, explain: bool) -> String {
     out
 }
 
+/// `project` is a project ID. Events without a known owner appear only when no project is asked for.
 pub fn activity(s: &Store, project: Option<&str>, skill: Option<&str>, since: Option<&str>) -> Res<Value> {
     let mut q = s.db.prepare(
-        "SELECT at,operation,skill,version,project,result,evidence FROM events
-         WHERE (?1 IS NULL OR project=?1) AND (?2 IS NULL OR skill=?2) AND (?3 IS NULL OR at>=?3) ORDER BY rowid",
+        "SELECT at,operation,skill,version,project,result,evidence,project_id,agent FROM events
+         WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR skill=?2) AND (?3 IS NULL OR at>=?3) ORDER BY rowid",
     )?;
     let ev: Vec<Value> = q
         .query_map([project, skill, since], |r| {
             Ok(json!({"at": r.get::<_, String>(0)?, "operation": r.get::<_, String>(1)?, "skill": r.get::<_, Option<String>>(2)?,
-                "version": r.get::<_, Option<String>>(3)?, "project": r.get::<_, Option<String>>(4)?, "result": r.get::<_, String>(5)?, "evidence": r.get::<_, String>(6)?}))
+                "version": r.get::<_, Option<String>>(3)?, "project": r.get::<_, Option<String>>(4)?, "result": r.get::<_, String>(5)?, "evidence": r.get::<_, String>(6)?,
+                "project_id": r.get::<_, Option<String>>(7)?, "agent": r.get::<_, Option<String>>(8)?}))
         })?
         .collect::<Result<_, _>>()?;
     let mut counts = std::collections::BTreeMap::<String, i64>::new();

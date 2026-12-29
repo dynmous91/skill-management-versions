@@ -16,6 +16,8 @@ Report these separately, because they can differ:
 
 - **Selected**: `selected.version` and `selected.rule`.
 - **Applied**: for each entry in `agents`, `applied.version` and `applied.state`, the files on disk. Codex and Claude Code can differ.
+- **Pending**: `pending` for each agent. After `svm rollback --agent <agent>` the selection stays, so the applied version is older and the next apply installs the selected one again. This is expected. `last_change.kind` says whether this agent's last change here was an `apply`, a `rollback` or an `uninstall`; use it to explain a difference.
+- **Conflicts**: in `svm_preview`, `plan.blocked` and `plan.conflicts` list other skills with the same name. Name them and suggest `--as <name>`.
 - **Observed**: `observed.discovery`, with its date and client when present. If `observed.overridden_by` is set, say first that the project's copy is not the one in use.
 - **Unknown**: `observed.invocation`. Never estimate usage from selections or applies.
 
@@ -29,4 +31,4 @@ These tools cannot change anything. When the user wants a change, show the comma
 
 Then suggest starting a new task, since a running conversation can keep the old instructions.
 
-If a tool is missing, denied or returns an error, say that the current state is unavailable and give the command `svm current --explain`. Do not infer the state from files or from earlier answers.
+If a tool is missing, disconnected, denied or returns an error, say that the current state is unavailable and give the command `svm current --explain`. When the error has a `next` command, show that too. Do not infer the state from files or from earlier answers.

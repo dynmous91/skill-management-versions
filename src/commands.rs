@@ -256,9 +256,9 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
             Ok(o)
         }
         Cmd::Update { skill, preview, ok } => update(ctx, project()?, &skill, preview, ok),
-        Cmd::Plan { agent, replace_drift } => {
+        Cmd::Plan { agent, replace_drift, allow_conflict } => {
             let p = project()?;
-            let o = PlanOpts { agent: deploy::choose_agent(s, &p.id, agent.as_deref())?, replace_drift, ..Default::default() };
+            let o = PlanOpts { agent: deploy::choose_agent(s, &p.id, agent.as_deref())?, replace_drift, allow_conflict, ..Default::default() };
             let pl = deploy::plan(s, &p, &o)?;
             deploy::save_plan(s, &p, &pl, &o)?;
             let none = pl.changes().next().is_none() && pl.blocked.is_empty();
@@ -271,7 +271,7 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
             })
         }
         Cmd::Apply { plan } => apply(s, &project()?, &plan),
-        Cmd::Rollback { agent, project: _, to, preview, replace_drift, ok } => {
+        Cmd::Rollback { agent, project: _, to, preview, replace_drift, allow_conflict, ok } => {
             let p = project()?;
             let agent = deploy::choose_agent(s, &p.id, agent.as_deref())?;
             let last: i64 =
@@ -288,13 +288,32 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
                 |r| r.get(0),
             )?;
             let n = n.ok_or_else(|| fail(Code::Unresolved, "there is no such applied generation to return to").hint("svm generations"))?;
-            let o = PlanOpts { agent, rollback_to: Some(n), replace_drift, ..Default::default() };
+            let o = PlanOpts { agent, rollback_to: Some(n), replace_drift, allow_conflict, ..Default::default() };
             reviewed_plan(ctx, &p, o, preview, &ok, &format!("roll back to generation {n}"))
         }
         Cmd::Uninstall { agent, preview, ok } => {
             let p = project()?;
             let agent = deploy::choose_agent(s, &p.id, agent.as_deref())?;
             reviewed_plan(ctx, &p, PlanOpts { agent, uninstall: true, ..Default::default() }, preview, &ok, "remove these managed exports")
+        }
+        Cmd::Conflicts { agent } => {
+            let p = project()?;
+            let agents = match agent {
+                Some(a) => vec![Agent::parse(&a)?],
+                None => agent::ALL.to_vec(),
+            };
+            let mut found = vec![];
+            for a in agents {
+                found.extend(deploy::clashes(s, &p, a)?);
+            }
+            let t: Vec<_> = found.iter().map(|c| format!("{:<12} {:<17} {}", c.agent.title(), c.kind.replace('_', " "), clean(&c.detail))).collect();
+            Ok(Out {
+                text: if t.is_empty() { "No name conflicts for the selected skills.".into() } else { t.join("\n") },
+                data: json!({"conflicts": found}),
+                next: (!found.is_empty()).then(|| "svm use <skill>@<version> --as <another name>".into()),
+                project: Some(p.summary()),
+                ..Default::default()
+            })
         }
         Cmd::Generations => {
             let p = project()?;
@@ -317,7 +336,7 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
         }
         Cmd::Recover => {
             let done = deploy::recover(s)?;
-            let t: Vec<_> = done.iter().map(|(p, what)| format!("{}: {what}", p.display())).collect();
+            let t: Vec<_> = done.iter().map(|(p, op, what)| format!("{}: {what} ({op})", p.display())).collect();
             Ok(ok(if t.is_empty() { "Nothing to recover.".into() } else { t.join("\n") }, json!({"recovered": t})))
         }
         Cmd::Doctor { agent } => doctor(s, project().ok(), agent),
@@ -328,14 +347,43 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
         }
         Cmd::Projects => {
             let mut q = s.db.prepare(
-                "SELECT p.root,(SELECT group_concat(adapter||':'||name,' ') FROM deployments d WHERE d.project_id=p.id) FROM projects p ORDER BY root",
+                "SELECT p.id,p.root,(SELECT group_concat(adapter||':'||name,' ') FROM deployments d WHERE d.project_id=p.id) FROM projects p ORDER BY root",
             )?;
-            let rows: Vec<(String, Option<String>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            let t: Vec<_> = rows.iter().map(|(r, e)| format!("{r}   exports: {}", e.as_deref().unwrap_or("none"))).collect();
+            let rows: Vec<(String, String, Option<String>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+            let t: Vec<_> = rows.iter().map(|(i, r, e)| format!("{i}  {r}   exports: {}", e.as_deref().unwrap_or("none"))).collect();
             Ok(ok(
                 if t.is_empty() { "No projects.".into() } else { t.join("\n") },
-                json!({"projects": rows.iter().map(|(r, e)| json!({"root": r, "exports": e})).collect::<Vec<_>>()}),
+                json!({"projects": rows.iter().map(|(i, r, e)| json!({"id": i, "root": r, "exports": e})).collect::<Vec<_>>()}),
             ))
+        }
+        Cmd::Diagnostics { operation, export, clear } => {
+            if clear {
+                let n = s.db.execute("DELETE FROM diagnostics", [])?;
+                return Ok(ok(format!("Deleted {n} entries. Backups, locks and rollback history are unchanged."), json!({"deleted": n})));
+            }
+            let v = diagnostics::list(s, operation.as_deref())?;
+            if let Some(f) = export {
+                let mut h = fs::OpenOptions::new().write(true).create_new(true).open(&f)?;
+                h.write_all(&serde_json::to_vec_pretty(&json!({"diagnostics": v}))?)?;
+                return Ok(ok(format!("Wrote {}.", f.display()), json!({"file": f})));
+            }
+            let mut t = String::new();
+            for e in &v {
+                let f = |k: &str| clean(e[k].as_str().unwrap_or("-"));
+                t.push_str(&format!(
+                    "{}  {}  {:<16} {:<9} {:<12} {}  {}@{}  {}\n",
+                    f("timestamp"),
+                    f("operation_id"),
+                    f("operation"),
+                    f("stage"),
+                    f("status"),
+                    f("agent"),
+                    f("skill_id"),
+                    f("version"),
+                    f("error")
+                ));
+            }
+            Ok(ok(if v.is_empty() { "No failed or interrupted operations are recorded.".into() } else { t }, json!({"diagnostics": v})))
         }
         Cmd::Activity { cmd } => activity(s, cmd),
         Cmd::Bundle { cmd } => match cmd {
@@ -449,7 +497,7 @@ fn init(s: &Store, dir: &Path, moved: Option<&Path>) -> Res<Out> {
             return Err(fail(Code::RecoveryRequired, "that project has an interrupted change; move it back and run svm recover first"));
         }
         let tx = s.db.unchecked_transaction()?;
-        for t in ["deployments", "generations", "selection_history", "plans", "edits", "drafts", "observations"] {
+        for t in ["deployments", "generations", "selection_history", "plans", "edits", "drafts", "observations", "events", "diagnostics"] {
             tx.execute(&format!("UPDATE {t} SET project_id=?1 WHERE project_id=?2"), [&p.id, &oid])?;
         }
         tx.execute("DELETE FROM projects WHERE id=?1", [&oid])?;
@@ -907,7 +955,7 @@ fn apply(s: &Store, p: &Project, id: &str) -> Res<Out> {
         Applied::NoChange => {
             Out { text: "Already applied. No changes.".into(), data: json!({"changed": false}), project: Some(p.summary()), ..Default::default() }
         }
-        Applied::Generation(n) => Out {
+        Applied::Generation(n, op) => Out {
             text: format!(
                 "{} as generation {n} and verified on disk.\n{}{}Start a new {} task to use the new instructions.",
                 if pl.rollback.is_some() { "Rolled back" } else { "Applied" },
@@ -915,7 +963,7 @@ fn apply(s: &Store, p: &Project, id: &str) -> Res<Out> {
                 pl.rollback.as_ref().map(deploy::rollback_text).unwrap_or_default(),
                 pl.agent.title()
             ),
-            data: json!({"changed": true, "generation": n, "plan": pl.data()}),
+            data: json!({"changed": true, "generation": n, "operation_id": op, "plan": pl.data()}),
             warnings: pl.warnings.clone(),
             next: Some(format!("svm observe --agent {}   (checks that {} lists it)", pl.agent.key(), pl.agent.title())),
             project: Some(p.summary()),
@@ -960,16 +1008,40 @@ fn doctor(s: &Store, p: Option<Project>, only: Option<String>) -> Res<Out> {
         }
     }
     lines.push((bad.is_empty(), format!("catalog: {objects} stored objects, {} corrupted {}", bad.len(), bad.join(" "))));
+    let mut next = None;
+    // Versions whose files are gone: they are listed, but cannot be selected or restored.
+    let mut lost = vec![];
+    for k in s.skills()? {
+        for r in s.revisions(&k.id)?.into_iter().filter(|r| !s.home.join("objects").join(&r.digest).is_dir()) {
+            lost.push(format!("{}@{}", k.alias, r.version()));
+        }
+    }
+    if lost.is_empty() {
+        lines.push((true, "catalog: the files of every saved version are present".into()));
+    } else {
+        lines.push((false, format!("catalog: files are missing for {}", lost.join(", "))));
+    }
+    if !lost.is_empty() || !bad.is_empty() {
+        next = Some("import those versions again, or use a folder made by svm backup".to_owned());
+    }
     for a in agent::ALL.into_iter().filter(|a| only.is_none_or(|o| o == *a)) {
         match observe::binary(a, &s.config()?) {
             Ok(b) => lines.push((true, format!("{}: {}", a.key(), b.display()))),
             Err(e) => lines.push((only.is_none(), format!("{}: {}", a.key(), e.msg))),
         }
+        let (fine, what) = plugin::installed(a);
+        lines.push((fine, format!("{}: management plugin {what}", a.key())));
+        if !fine && next.is_none() {
+            next = Some("svm plugin export --out <new folder>, then install it again".into());
+        }
     }
-    let mut next = None;
     if let Some(p) = &p {
-        let pend = deploy::pending(s, &p.id)?;
-        lines.push((!pend, if pend { "project: an interrupted change needs svm recover".into() } else { "project: no interrupted change".into() }));
+        let ids = deploy::pending_ids(s, &p.id)?;
+        let pend = !ids.is_empty();
+        lines.push((
+            !pend,
+            if pend { format!("project: an interrupted change needs svm recover ({})", ids.join(", ")) } else { "project: no interrupted change".into() },
+        ));
         if pend {
             next = Some("svm recover".into());
         }
@@ -1042,9 +1114,18 @@ fn observe(s: &Store, p: Project, a: Agent) -> Res<Out> {
         };
         t.push_str(&format!("{:<28} {state}\n", dep.name));
         if let Some(o) = a.overridden_by(&p.root, &dep.name) {
-            t.push_str(&format!("{:<28} but your personal skill {} is used instead\n", "", o.display()));
+            t.push_str(&format!("{:<28} but the skill {} is used instead\n", "", o.display()));
         }
-        s.record(&new_id("ev"), "observe", Some(&dep.alias), Some(&dep.version), Some(&p.alias), "client skill list")?;
+        s.record(&Event {
+            id: new_id("ev"),
+            op: "observe",
+            skill: &dep.alias,
+            version: &dep.version,
+            project_id: &p.id,
+            project: &p.alias,
+            agent: Some(a),
+            evidence: "client skill list",
+        })?;
         d.push(json!({"name": dep.name, "listed": ours, "copies": copies, "overridden_by": a.overridden_by(&p.root, &dep.name)}));
     }
     t.push_str(&format!(
@@ -1052,6 +1133,27 @@ fn observe(s: &Store, p: Project, a: Agent) -> Res<Out> {
         a.title()
     ));
     Ok(Out { text: t, data: json!({"agent": a, "client": seen.client, "skills": d}), project: Some(p.summary()), ..Default::default() })
+}
+
+/// Project ID for an ID, a folder, or a folder name that only one registered project has.
+fn registered(s: &Store, key: &str) -> Res<String> {
+    let mut q = s.db.prepare("SELECT id,root,alias FROM projects ORDER BY root")?;
+    let all: Vec<(String, String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let path = std::path::absolute(key).map(|p| p.canonicalize().unwrap_or(p).to_string_lossy().into_owned()).ok();
+    if let Some(p) = all.iter().find(|p| p.0 == key).or_else(|| all.iter().find(|p| key.contains('/') && Some(&p.1) == path.as_ref())) {
+        return Ok(p.0.clone());
+    }
+    let m: Vec<_> = all.iter().filter(|p| p.2 == key).collect();
+    match m.as_slice() {
+        [one] => Ok(one.0.clone()),
+        [] => Err(fail(Code::Unresolved, format!("no registered project named \"{}\"", clean(key))).hint("svm projects")),
+        many => {
+            let l: Vec<_> = many.iter().map(|p| format!("  {}  {}", p.0, clean(&p.1))).collect();
+            Err(fail(Code::Unresolved, format!("\"{}\" names several projects:\n{}", clean(key), l.join("\n")))
+                .data(json!({"candidates": many.iter().map(|p| json!({"id": p.0, "root": p.1})).collect::<Vec<_>>()}))
+                .hint("svm activity show --project <the ID in the first column>"))
+        }
+    }
 }
 
 fn activity(s: &Store, c: ActivityCmd) -> Res<Out> {
@@ -1071,11 +1173,22 @@ fn activity(s: &Store, c: ActivityCmd) -> Res<Out> {
             if since.as_ref().is_some_and(|x| x.len() < 10 || !x.bytes().all(|b| b.is_ascii_digit() || b"-:TZ".contains(&b))) {
                 return Err(fail(Code::Invalid, "--since needs a date such as 2026-12-01"));
             }
+            let project = project.map(|p| registered(s, &p)).transpose()?;
             let v = status::activity(s, project.as_deref(), skill.as_deref(), since.as_deref())?;
             let mut t = String::new();
             for e in v["events"].as_array().unwrap() {
                 let f = |k: &str| clean(e[k].as_str().unwrap_or("-"));
-                t.push_str(&format!("{}  {:<10} {}@{}  {}  ({})\n", f("at"), f("operation"), f("skill"), f("version"), f("project"), f("evidence")));
+                t.push_str(&format!(
+                    "{}  {:<10} {}@{}  {}  {}  {}  ({})\n",
+                    f("at"),
+                    f("operation"),
+                    f("skill"),
+                    f("version"),
+                    f("agent"),
+                    f("project"),
+                    if e["project_id"].is_null() { "(project unknown)".into() } else { f("project_id") },
+                    f("evidence")
+                ));
             }
             for (k, n) in v["counts"].as_object().unwrap() {
                 t.push_str(&format!("{k}: {n}\n"));
@@ -1097,19 +1210,30 @@ fn activity(s: &Store, c: ActivityCmd) -> Res<Out> {
 }
 
 fn backup(s: &Store, dir: &Path) -> Res<Out> {
-    if dir.exists() {
+    if fs::symlink_metadata(dir).is_ok() {
         return Err(fail(Code::Conflict, format!("{} already exists", dir.display())));
     }
-    if fs::read_dir(s.home.join("transactions"))?.next().is_some() {
+    if deploy::any_pending(s)? {
         return Err(fail(Code::RecoveryRequired, "an interrupted change must be settled first").hint("svm recover"));
     }
-    fs::create_dir_all(dir)?;
-    // Catalog first: objects are immutable, so everything it refers to is already on disk.
-    s.db.execute("VACUUM INTO ?1", [dir.join("catalog.sqlite").to_string_lossy()])?;
-    copy(&s.home.join("objects"), &dir.join("objects"))?;
-    copy(&s.home.join("work"), &dir.join("work"))?;
-    if s.home.join("config.toml").exists() {
-        fs::copy(s.home.join("config.toml"), dir.join("config.toml"))?;
+    // Built under another name, so a folder with the requested name is always complete.
+    let mut tmp = dir.as_os_str().to_owned();
+    tmp.push(format!(".partial-{}", new_id("bk")));
+    let tmp = Path::new(&tmp);
+    let r = (|| {
+        fs::create_dir_all(tmp)?;
+        // Catalog first: objects are immutable, so everything it refers to is already on disk.
+        copy_db(&s.db, &tmp.join("catalog.sqlite"))?;
+        copy(&s.home.join("objects"), &tmp.join("objects"))?;
+        copy(&s.home.join("work"), &tmp.join("work"))?;
+        if s.home.join("config.toml").exists() {
+            fs::copy(s.home.join("config.toml"), tmp.join("config.toml"))?;
+        }
+        Ok(fs::rename(tmp, dir)?)
+    })();
+    if let Err(e) = r {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(e);
     }
     Ok(ok(format!("Backed up the catalog to {0}.\nTo check it: SVM_HOME=\"{0}\" svm doctor", dir.canonicalize()?.display()), json!({"path": dir})))
 }
@@ -1122,6 +1246,7 @@ fn copy(from: &Path, to: &Path) -> Res<()> {
         if t.is_dir() {
             copy(&e.path(), &to.join(e.file_name()))?;
         } else if t.is_file() {
+            crate::fault::space()?;
             fs::copy(e.path(), to.join(e.file_name()))?;
         }
     }

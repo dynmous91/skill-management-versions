@@ -351,7 +351,16 @@ pub fn commit(ctx: &Ctx, p: &Project, c: Choice) -> Res<Project> {
     };
     let changed = deploy::write_selection(&ctx.store, p, &manifest, &lock_text(&lock))?;
     if changed {
-        ctx.store.record(&new_id("ev"), "select", Some(alias), Some(&c.rev.version()), Some(&p.alias), "svm command")?;
+        ctx.store.record(&Event {
+            id: new_id("ev"),
+            op: "select",
+            skill: alias,
+            version: &c.rev.version(),
+            project_id: &p.id,
+            project: &p.alias,
+            agent: None,
+            evidence: "svm command",
+        })?;
     }
     Project::load(&p.root)
 }

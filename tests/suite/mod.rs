@@ -3,7 +3,7 @@ use crate::{AGENT, BASE};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -468,26 +468,110 @@ fn foreign_folders_links_and_hand_edits_are_protected() {
     assert!(snapshot(&t.p("svm/backups")).values().any(|b| b == b"scrap"));
 }
 
+/// Ambiguous names stop a plan unless exactly the copies found were accepted. Nothing foreign is ever touched.
 #[test]
-fn duplicate_names_are_reported() {
+fn duplicate_names_block_activation() {
     let t = T::new();
     t.two_versions();
     t.init(&["a"]);
     t.ok("a", &["use", "demo@v1"]);
-    let d = t.p(&format!("home/{BASE}/skills/demo"));
-    fs::create_dir_all(&d).unwrap();
-    fs::copy(t.p("src/demo/SKILL.md"), d.join("SKILL.md")).unwrap();
-    let w = t.ok("a", &["plan"])["warnings"].to_string();
-    if AGENT == "claude" {
-        assert!(w.contains("instead of this project's"), "{w}");
-        t.apply("a");
-        assert!(t.status("a", "demo")["agents"][0]["observed"]["overridden_by"].is_string());
-        // A different export name avoids the personal skill.
-        t.ok("a", &["use", "demo@v1", "--as", "team-demo"]);
-        assert_eq!(t.ok("a", &["plan"])["warnings"], serde_json::json!([]));
-    } else {
-        assert!(w.contains("cannot tell them apart"), "{w}");
-    }
+    let plan = |x: &[&str]| t.ok("a", &[&["plan"], x].concat())["data"].clone();
+    let blocked = |v: &Value| v["blocked"].as_array().unwrap().len();
+    let id = |v: &Value| v["plan_id"].as_str().unwrap().to_owned();
+    let copy = |dir: &str, body: &str| {
+        let d = t.p("home").join(BASE).join("skills").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("SKILL.md"), format!("---\nname: demo\ndescription: d\n---\n{body}")).unwrap();
+        d
+    };
+    assert_eq!(t.ok("a", &["conflicts"])["data"]["conflicts"], serde_json::json!([]));
+    let clean = plan(&[]);
+    assert_eq!((blocked(&clean), &clean["conflicts"]), (0, &serde_json::json!([])));
+
+    // A copy that appears after the review stops the apply. The folder name does not matter, only the skill name.
+    let other = copy("renamed", "one");
+    let home = snapshot(&t.p("home"));
+    t.err("a", &["apply", "--plan", &id(&clean)], 5);
+    assert!(t.exported("a", "demo").is_none());
+    let v = plan(&[]);
+    assert_eq!((blocked(&v), v["conflicts"][0]["path"].as_str()), (1, other.to_str()));
+    assert!(v["blocked"][0].as_str().unwrap().contains("--as <name>"));
+    t.err("a", &["apply", "--plan", &id(&v)], 5);
+    let c = t.ok("a", &["conflicts", "--agent", AGENT])["data"]["conflicts"].clone();
+    assert_eq!((c[0]["kind"].as_str(), c[0]["agent"].as_str()), (Some("separate_copy"), Some(AGENT)));
+
+    // Accepting is limited to this name and these copies.
+    assert_eq!(blocked(&plan(&["--allow-conflict", "other"])), 1);
+    let ok = plan(&["--allow-conflict", "demo"]);
+    assert_eq!((blocked(&ok), ok["conflicts"][0]["allowed"].as_bool()), (0, Some(true)));
+    copy("renamed", "changed after the review");
+    t.err("a", &["apply", "--plan", &id(&ok)], 5);
+    copy("renamed", "one");
+    let second = copy("second", "two");
+    t.err("a", &["apply", "--plan", &id(&ok)], 5);
+    assert!(t.exported("a", "demo").is_none());
+    fs::remove_dir_all(second).unwrap();
+    t.ok("a", &["apply", "--plan", &id(&ok)]);
+    assert!(t.exported("a", "demo").is_some());
+    let s = t.status("a", "demo")["agents"][0]["observed"]["overridden_by"].clone();
+    assert_eq!(s.is_string(), AGENT == "claude", "a personal skill replaces the project's only in Claude Code");
+
+    // The earlier acceptance does not carry over to the next change, including a rollback.
+    assert_eq!(blocked(&plan(&[])), 0, "files already in place are only reported");
+    t.ok("a", &["use", "demo@v2"]);
+    assert_eq!(blocked(&plan(&[])), 1);
+    let id2 = id(&plan(&["--allow-conflict", "demo"]));
+    t.ok("a", &["apply", "--plan", &id2]);
+    t.err("a", &["rollback"], 5);
+    t.approve("a", &["rollback", "--allow-conflict", "demo"]);
+    // Another export name resolves it, and the managed copy under the old name can be removed.
+    t.ok("a", &["use", "demo@v1", "--as", "team-demo"]);
+    let v = plan(&[]);
+    assert_eq!((blocked(&v), &v["conflicts"]), (0, &serde_json::json!([])));
+    t.apply("a");
+    assert!(t.exported("a", "demo").is_none() && t.exported("a", "team-demo").is_some());
+    // Removing works even while the name is ambiguous.
+    t.ok("a", &["use", "demo@v1", "--as", "demo"]);
+    let id3 = id(&plan(&["--allow-conflict", "demo"]));
+    t.ok("a", &["apply", "--plan", &id3]);
+    t.approve("a", &["uninstall"]);
+    assert!(t.exported("a", "demo").is_none());
+
+    // An unmanaged folder at the target is a different problem and can never be accepted.
+    let mine = t.p(&format!("a/{BASE}/skills/demo"));
+    fs::create_dir_all(&mine).unwrap();
+    fs::write(mine.join("SKILL.md"), "mine").unwrap();
+    let v = plan(&["--allow-conflict", "demo", "--replace-drift", "demo"]);
+    assert!(v["blocked"][0].as_str().unwrap().contains("not managed by svm"));
+    t.err("a", &["apply", "--plan", &id(&v)], 5);
+    assert!(t.ok("a", &["conflicts"])["data"]["conflicts"].to_string().contains("unmanaged_target"));
+    assert_eq!(t.exported("a", "demo").unwrap(), "mine");
+    assert_eq!(snapshot(&t.p("home")), home);
+}
+
+/// Copies in the repository's parent folders are found, and nested ones where the agent looks for them.
+#[test]
+fn duplicates_are_found_where_the_agent_looks() {
+    let t = T::new();
+    t.two_versions();
+    fs::create_dir_all(t.p("a/.git")).unwrap();
+    fs::create_dir_all(t.p("a/sub")).unwrap();
+    t.init(&["a/sub"]);
+    t.ok("a/sub", &["use", "demo@v1"]);
+    let found = || t.ok("a/sub", &["conflicts", "--agent", AGENT])["data"]["conflicts"].as_array().unwrap().len();
+    let put = |p: String| {
+        fs::create_dir_all(t.p(&p)).unwrap();
+        fs::copy(t.p("src/demo/SKILL.md"), t.p(&p).join("SKILL.md")).unwrap();
+    };
+    put(format!("a/{BASE}/skills/demo"));
+    assert_eq!(found(), 1);
+    put(format!("home/{BASE}/skills/group/demo"));
+    assert_eq!(found(), if AGENT == "codex" { 2 } else { 1 });
+    // A link back to the project's own copy is not another skill.
+    t.ok("a/sub", &["use", "demo@v1", "--as", "own"]);
+    t.apply("a/sub");
+    std::os::unix::fs::symlink(t.p(&format!("a/sub/{BASE}/skills/own")), t.p(&format!("home/{BASE}/skills/own"))).unwrap();
+    assert_eq!(found(), 0);
 }
 
 // ---- R10 recovery
@@ -496,7 +580,7 @@ fn duplicate_names_are_reported() {
 #[test]
 fn every_interruption_recovers() {
     let mut points = 0;
-    for chunk in (1..=60).collect::<Vec<usize>>().chunks(6) {
+    for chunk in (1..=60).collect::<Vec<usize>>().chunks(10) {
         let hits: Vec<bool> = std::thread::scope(|s| {
             let h: Vec<_> = chunk.iter().map(|n| s.spawn(move || interrupted(*n))).collect();
             h.into_iter().map(|h| h.join().unwrap()).collect()
@@ -542,6 +626,10 @@ fn interrupted(n: usize) -> bool {
     if fs::read_dir(t.p("svm/transactions")).unwrap().flatten().any(|e| e.path().join("journal.json").exists()) {
         t.err("a", &["use", "demo@v2"], 8);
     }
+    // Recovery can itself be stopped, and is then simply repeated.
+    let mut c = t.cmd("a", &["recover", "--json"]);
+    c.env("SVM_FAULT_AT", (n % 4 + 1).to_string());
+    assert!([0, 99].contains(&out(c).0));
     t.ok("a", &["recover"]);
     let now = snapshot(&t.p("a"));
     assert!(skills(&now) == skills(&old) || skills(&now) == skills(&new), "point {n}: mixed generation {:?}", now.keys());
@@ -701,69 +789,360 @@ fn moved_project_keeps_ownership() {
     assert_eq!(v["data"]["actions"][0]["action"], "unchanged");
 }
 
-// ---- R05 remote sources, served from a local fixture
-
-type Files = BTreeMap<String, (u16, String, Vec<u8>)>;
-
-struct Web {
-    base: String,
-    files: std::sync::Arc<std::sync::Mutex<Files>>,
+/// The disk fills up at each write in turn and stays full until the command ends. Every command must leave the old state,
+/// the new state, or a pending change that svm recover settles once there is space again.
+#[test]
+fn a_full_disk_never_leaves_a_mixed_state() {
+    let t = T::new();
+    t.two_versions();
+    t.init(&["a"]);
+    fs::create_dir_all(t.p(&format!("a/{BASE}/skills/mine"))).unwrap();
+    fs::write(t.p(&format!("a/{BASE}/skills/mine/SKILL.md")), "mine").unwrap();
+    for v in ["demo@v1", "demo@v2"] {
+        t.ok("a", &["use", v]);
+        t.apply("a");
+    }
+    let intent = || (fs::read(t.p("a/skills.toml")).unwrap(), fs::read(t.p("a/skills.lock")).unwrap());
+    let full = |args: &[&str], n: usize| {
+        let mut c = t.cmd("a", &[args, &["--json"]].concat());
+        c.env("SVM_FULL_AT", n.to_string());
+        out(c)
+    };
+    for what in ["apply", "rollback", "use", "undo"] {
+        let (mut failures, mut pending) = (0, 0);
+        for n in 1..40 {
+            // Start from v2 selected and applied, or v1 applied when there must be something to apply.
+            t.ok("a", &["use", "demo@v2"]);
+            t.apply("a");
+            if what == "apply" {
+                t.ok("a", &["use", "demo@v1"]);
+            }
+            let id = match what {
+                "apply" => t.ok("a", &["plan"])["data"]["plan_id"].clone(),
+                "rollback" => {
+                    // Make the generation before the current one v1.
+                    t.ok("a", &["use", "demo@v1"]);
+                    t.apply("a");
+                    t.ok("a", &["use", "demo@v2"]);
+                    t.apply("a");
+                    t.err("a", &["rollback"], 4)["data"]["approve"].clone()
+                }
+                _ => Value::Null,
+            };
+            let id = id.as_str().unwrap_or("");
+            let (files, chosen) = (t.exported("a", "demo").unwrap(), intent());
+            let (code, v) = match what {
+                "apply" => full(&["apply", "--plan", id], n),
+                "rollback" => full(&["rollback", "--approve", id], n),
+                "use" => full(&["use", "demo@v1"], n),
+                _ => full(&["undo"], n),
+            };
+            if code != 0 {
+                failures += 1;
+                assert!(code == 6 || code == 8, "{what} {n}: {v}");
+                assert!(v["next"].as_str().unwrap().contains("disk space"), "{what} {n}: {v}");
+                let waiting = t.p("svm/transactions").read_dir().unwrap().count();
+                assert_eq!(waiting > 0, code == 8, "{what} {n}: a pending change is always announced: {v}");
+                if code == 8 {
+                    pending += 1;
+                    t.ok("a", &["recover"]);
+                } else {
+                    assert_eq!((t.exported("a", "demo").unwrap(), intent()), (files.clone(), chosen.clone()), "{what} {n}");
+                }
+            }
+            if what == "apply" || what == "rollback" {
+                assert_eq!(intent(), chosen, "{what} {n}: the selection never moves");
+            } else {
+                assert_eq!(t.exported("a", "demo").unwrap(), files, "{what} {n}: applied files never move");
+            }
+            assert_eq!(t.exported("a", "mine").unwrap(), "mine");
+            t.ok("a", &["restore", "--frozen"]);
+            assert!(t.ok("a", &["doctor"])["data"].to_string().contains("every saved version are present"));
+            if code == 0 {
+                break;
+            }
+            assert!(n < 39, "{what} never completed");
+        }
+        assert!(failures >= 2 && pending >= 1, "{what}: {failures} failures, {pending} pending");
+    }
 }
 
-impl Web {
-    fn new() -> Web {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        let files = std::sync::Arc::new(std::sync::Mutex::new(Files::new()));
-        let f = files.clone();
-        std::thread::spawn(move || {
-            for c in l.incoming().flatten() {
-                let mut c = c;
-                let (mut buf, mut n) = ([0u8; 4096], 0);
-                while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    match c.read(&mut buf[n..]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(k) => n += k,
-                    }
-                }
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let path = req.split(' ').nth(1).unwrap_or("").to_owned();
-                let (s, h, b) = f.lock().unwrap().get(&path).cloned().unwrap_or((404, String::new(), vec![]));
-                let _ = write!(c, "HTTP/1.1 {s} X\r\nContent-Length: {}\r\nConnection: close\r\n{h}\r\n", b.len());
-                let _ = c.write_all(&b);
+/// An older catalog, as left by the previous release.
+fn downgrade(t: &T) {
+    let db = rusqlite::Connection::open(t.p("svm/catalog.sqlite")).unwrap();
+    db.execute_batch(
+        "DROP TABLE diagnostics; DROP INDEX events_by_project; ALTER TABLE events DROP COLUMN project_id;
+         ALTER TABLE events DROP COLUMN agent; PRAGMA user_version=3;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_interrupted_upgrade_keeps_the_old_catalog() {
+    let t = T::new();
+    t.two_versions();
+    t.init(&["a"]);
+    t.ok("a", &["use", "demo@v1"]);
+    t.apply("a");
+    let version = |p: &Path| -> i64 { rusqlite::Connection::open(p).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap() };
+    let current = version(&t.p("svm/catalog.sqlite"));
+    for (key, code) in [("SVM_FAULT_AT", 99), ("SVM_FULL_AT", 6)] {
+        for n in 1..10 {
+            downgrade(&t);
+            fs::remove_dir_all(t.p("svm/backups")).unwrap();
+            let mut c = t.cmd("a", &["current", "--json"]);
+            c.env(key, n.to_string());
+            let (got, v) = out(c);
+            if got == 0 {
+                assert!(n > 2);
+                break;
             }
-        });
-        Web { base, files }
-    }
-    fn set(&self, path: &str, status: u16, header: &str, body: impl Into<Vec<u8>>) {
-        self.files.lock().unwrap().insert(path.into(), (status, header.into(), body.into()));
-    }
-    fn commit(&self, sha: char, files: &[(&str, &str)]) {
-        let sha = sha.to_string().repeat(40);
-        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
-        for (p, s) in files {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(s.len() as u64);
-            h.set_mode(0o644);
-            b.append_data(&mut h, format!("skills-{sha}/{p}"), s.as_bytes()).unwrap();
+            assert_eq!(got, code, "{v}");
+            assert_eq!(version(&t.p("svm/catalog.sqlite")), 3, "{key} {n}: the upgrade is all or nothing");
+            // The copy saved first opens as a catalog of its own and upgrades. A failed copy leaves no file behind.
+            let copies: Vec<_> = fs::read_dir(t.p("svm/backups")).unwrap().flatten().map(|e| e.path()).collect();
+            assert_eq!(copies.len(), usize::from(!(key == "SVM_FULL_AT" && n == 1)), "{key} {n}");
+            for b in copies {
+                assert_eq!(version(&b), 3);
+                let home = t.p("old");
+                fs::create_dir(&home).unwrap();
+                fs::copy(&b, home.join("catalog.sqlite")).unwrap();
+                fs::rename(t.p("svm/objects"), home.join("objects")).unwrap();
+                let mut c = t.cmd("a", &["restore", "--frozen", "--json"]);
+                c.env("SVM_HOME", &home);
+                assert_eq!(out(c).0, 0);
+                fs::rename(home.join("objects"), t.p("svm/objects")).unwrap();
+                fs::remove_dir_all(home).unwrap();
+            }
+            // Simply running a command again completes the upgrade.
+            t.ok("a", &["restore", "--frozen"]);
+            assert_eq!(version(&t.p("svm/catalog.sqlite")), current);
         }
-        self.set("/repos/ex/skills/commits/main", 200, "", sha.clone());
-        self.set(&format!("/repos/ex/skills/commits/{sha}"), 200, "", sha.clone());
-        self.set(&format!("/ex/skills/tar.gz/{sha}"), 200, "", b.into_inner().unwrap().finish().unwrap());
     }
+    t.approve("a", &["uninstall"]);
+}
+
+#[test]
+fn damaged_data_is_reported_and_left_alone() {
+    let t = T::new();
+    t.two_versions();
+    t.init(&["a"]);
+    t.ok("a", &["use", "demo@v1"]);
+    t.apply("a");
+    t.ok("a", &["backup", t.p("bk").to_str().unwrap()]);
+    // A missing and a changed object
+    let digest = t.ok("a", &["info", "demo@v2"])["data"]["revision"]["digest"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(t.p("svm/objects").join(&digest)).unwrap();
+    let d = t.ok("a", &["doctor"]);
+    assert!(d["data"].to_string().contains("files are missing for demo@v2") && d["next"].is_string(), "{d}");
+    let digest = t.ok("a", &["info", "demo@v1"])["data"]["revision"]["digest"].as_str().unwrap().to_owned();
+    fs::write(t.p("svm/objects").join(&digest).join("SKILL.md"), "changed").unwrap();
+    assert!(t.ok("a", &["doctor"])["data"].to_string().contains("1 corrupted"));
+    t.err("a", &["render", "demo@v1"], 6);
+    // A damaged catalog file is never replaced or repaired silently.
+    fs::write(t.p("svm/catalog.sqlite"), "not a database, but long enough to be read as one".repeat(40)).unwrap();
+    let before = snapshot(&t.p("svm"));
+    for args in [["current"], ["doctor"], ["recover"]] {
+        assert!(t.err("a", &args, 6)["next"].as_str().unwrap().contains("svm backup"));
+    }
+    assert_eq!(snapshot(&t.p("svm")), before);
+    // The backup has every approved object, and reproduces the project from its two files.
+    let mut c = t.cmd("a", &["doctor", "--json"]);
+    c.env("SVM_HOME", t.p("bk"));
+    assert!(out(c).1["data"].to_string().contains("0 corrupted"));
+    for f in ["skills.toml", "skills.lock"] {
+        fs::copy(t.p("a").join(f), t.p("b").join(f)).unwrap();
+    }
+    let bk = |args: &[&str]| {
+        let mut c = t.cmd("b", &[args, &["--json"]].concat());
+        c.env("SVM_HOME", t.p("bk"));
+        out(c)
+    };
+    assert_eq!(bk(&["restore", "--frozen", "--offline"]).0, 0);
+    let id = bk(&["plan"]).1["data"]["plan_id"].as_str().unwrap().to_owned();
+    assert_eq!(bk(&["apply", "--plan", &id]).0, 0);
+    let files = |p: &str| {
+        let root = t.p(p);
+        snapshot(&root).into_iter().map(|(f, b)| (f.strip_prefix(&root).unwrap().to_owned(), b)).collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(files("a"), files("b"));
+}
+
+#[test]
+fn a_backup_is_complete_or_absent() {
+    let t = T::new();
+    t.two_versions();
+    let to = t.p("bk");
+    for n in 1..30 {
+        let mut c = t.cmd("a", &["backup", to.to_str().unwrap(), "--json"]);
+        c.env("SVM_FULL_AT", n.to_string());
+        if out(c).0 == 0 {
+            assert!(n > 2);
+            let objects = |h: &str| snapshot(&t.p(h).join("objects")).into_values().collect::<Vec<_>>();
+            assert_eq!(objects("svm"), objects("bk"));
+            return;
+        }
+        assert!(!to.exists());
+        assert!(!fs::read_dir(t.p("")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("partial")));
+    }
+    panic!("the backup never completed");
+}
+
+/// One failed change can be followed to its recovery by its ID, and nothing private is kept on the way.
+#[test]
+fn diagnostics_trace_a_failure_without_private_content() {
+    let t = T::new();
+    let private = ["PROMPT-SECRET", "BODY-SECRET", "URL-SECRET", t.p("").to_str().unwrap().trim_end_matches('/').to_owned().leak()];
+    let d = t.skill("demo", "demo", "BODY-SECRET one\n2\n3\n4\n5\n");
+    t.approve("a", &["import", &d, "--label", "v1"]);
+    t.skill("demo", "demo", "BODY-SECRET two\n2\n3\n4\n5\n");
+    t.approve("a", &["import", &d, "--label", "v2"]);
+    t.err("a", &["import", "https://example.org/x?token=URL-SECRET"], 2);
+    t.init(&["a"]);
+    t.ok("a", &["activity", "enable"]);
+    t.ok("a", &["use", "demo@v1"]);
+    t.draft("a", "demo", "--project", |s| s + "PROMPT-SECRET\n");
+    t.approve("a", &["save", "demo", "--project"]);
+    t.apply("a");
+    let show = |id: &str| t.ok("a", &["diagnostics", "--operation", id])["data"]["diagnostics"].as_array().unwrap().clone();
+    let all = || t.ok("a", &["diagnostics"])["data"]["diagnostics"].as_array().unwrap().clone();
+    assert_eq!(all().len(), 0, "success leaves no trace here");
+    let steps = |v: &[Value]| v.iter().map(|e| format!("{} {}", e["stage"].as_str().unwrap(), e["status"].as_str().unwrap())).collect::<Vec<_>>();
+
+    // A crash: the pending change names its operation, before and after recovery.
+    t.approve("a", &["use", "demo@v2"]);
+    let plan = t.ok("a", &["plan"])["data"]["plan_id"].as_str().unwrap().to_owned();
+    let mut op = String::new();
+    for n in 1..30 {
+        let mut c = t.cmd("a", &["apply", "--plan", &plan, "--json"]);
+        c.env("SVM_FAULT_AT", n.to_string());
+        out(c);
+        if t.exported("a", "demo").is_none() {
+            op = fs::read_dir(t.p("svm/transactions")).unwrap().flatten().next().unwrap().file_name().into_string().unwrap();
+            break;
+        }
+        t.ok("a", &["recover"]);
+    }
+    assert!(t.ok("a", &["doctor"])["data"].to_string().contains(&op));
+    // Something else is in the way, so the first recovery stops. The second one works.
+    let f = t.p(&format!("a/{BASE}/skills/demo"));
+    fs::create_dir_all(&f).unwrap();
+    fs::write(f.join("SKILL.md"), "BODY-SECRET three").unwrap();
+    assert_eq!(t.err("a", &["recover"], 8)["operation_id"], *op);
+    fs::remove_dir_all(&f).unwrap();
+    t.ok("a", &["recover"]);
+    let v = show(&op);
+    assert_eq!(steps(&v), ["plan reviewed", "change interrupted", "recovery stopped", "recovery restored"]);
+    for e in &v {
+        assert_eq!((e["operation"].as_str(), e["agent"].as_str(), e["version"].as_str()), (Some("skill.apply"), Some(AGENT), Some("v2")));
+        assert_eq!((e["plan_id"].as_str(), e["verified"].as_bool()), (Some(&*plan), Some(e["status"] == "restored")));
+    }
+    // An ordinary failure is printed with its ID and is reversed in the same command.
+    let mut c = t.cmd("a", &["apply", "--plan", &plan, "--json"]);
+    c.env("SVM_FULL_AT", "2");
+    let (code, e) = out(c);
+    assert_eq!(code, 6, "{e}");
+    assert_eq!(steps(&show(e["operation_id"].as_str().unwrap())), ["plan reviewed", "change failed", "recovery restored"]);
+    // A refused plan is a failure without a recovery.
+    t.ok("a", &["use", "demo@v1"]);
+    let e = t.err("a", &["apply", "--plan", &plan], 5);
+    let v = show(e["operation_id"].as_str().unwrap());
+    assert_eq!((steps(&v), v[1]["error"].as_str()), (vec!["plan reviewed".to_owned(), "change failed".to_owned()], Some("conflict")));
+
+    let (x, y) = (t.p("diag.json"), t.p("events.json"));
+    t.ok("a", &["diagnostics", "--export", x.to_str().unwrap()]);
+    t.ok("a", &["activity", "export", y.to_str().unwrap()]);
+    for f in [x, y] {
+        let text = fs::read_to_string(&f).unwrap();
+        assert!(text.contains("demo"));
+        for p in private {
+            assert!(!text.contains(p), "{p} is in {}", f.display());
+        }
+    }
+    // Clearing the optional history keeps the trace, and clearing the trace keeps recovery and rollback.
+    let n = all().len();
+    t.ok("a", &["activity", "clear"]);
+    assert_eq!(all().len(), n);
+    t.ok("a", &["diagnostics", "--clear"]);
+    assert_eq!(all().len(), 0);
+    t.ok("a", &["restore", "--frozen"]);
+    t.ok("a", &["use", "demo@v2", "--no-project-edits"]);
+    t.apply("a");
+    t.approve("a", &["rollback"]);
+}
+
+#[test]
+fn doctor_explains_schema_and_plugin_problems() {
+    let t = T::new();
+    t.ok("a", &["list"]);
+    let profile = t.p("home").join(if AGENT == "claude" { ".claude" } else { ".codex" });
+    let line = || t.ok("a", &["doctor", "--agent", AGENT])["data"].to_string();
+    assert!(line().contains("plugin is not installed"));
+    // As each client records an installed plugin.
+    let dir = if AGENT == "claude" { t.p("home/x") } else { profile.join("plugins/cache/svm-local/svm/1.0.0") };
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(profile.join("plugins")).unwrap();
+    let list = serde_json::json!({"version": 2, "plugins": {"svm@svm-local": [{"installPath": dir}]}});
+    fs::write(profile.join("plugins/installed_plugins.json"), list.to_string()).unwrap();
+    let server = |p: &str| fs::write(dir.join(".mcp.json"), serde_json::json!({"mcpServers": {"svm": {"command": p}}}).to_string()).unwrap();
+    server("/nowhere/svm");
+    assert!(line().contains("no longer exists"));
+    server(env!("CARGO_BIN_EXE_svm"));
+    assert!(line().contains("plugin is installed"));
+    rusqlite::Connection::open(t.p("svm/catalog.sqlite")).unwrap().pragma_update(None, "user_version", 99).unwrap();
+    assert!(t.err("a", &["doctor"], 7)["next"].as_str().unwrap().contains("svm version that last wrote"));
+}
+
+// ---- R05 remote sources, answered from saved responses without a socket
+
+struct Saved(PathBuf);
+
+impl Saved {
+    fn new(t: &T) -> Saved {
+        let d = t.p("responses");
+        fs::create_dir(&d).unwrap();
+        Saved(d)
+    }
+    fn set(&self, url: &str, head: Value, body: impl AsRef<[u8]>) {
+        let name: String = <sha2::Sha256 as sha2::Digest>::digest(url).iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(self.0.join(name), [format!("{head}\n").as_bytes(), body.as_ref()].concat()).unwrap();
+    }
+    /// Publish a commit and point the main branch at it.
+    fn commit(&self, sha: char, files: &[(&str, &str)]) {
+        let (sha, ok) = (sha.to_string().repeat(40), serde_json::json!({"status": 200}));
+        for r in ["main", &sha] {
+            self.set(&format!("https://api.github.com/repos/ex/skills/commits/{r}"), ok.clone(), &sha);
+        }
+        self.set(&format!("https://codeload.github.com/ex/skills/tar.gz/{sha}"), ok, archive(&sha, files));
+    }
+    fn clear(&self) {
+        for e in fs::read_dir(&self.0).unwrap().flatten() {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    fn run(&self, t: &T, cwd: &str, home: &str, args: &[&str]) -> (i32, Value) {
+        let mut c = t.cmd(cwd, &[args, &["--json"]].concat());
+        c.env("SVM_TEST_FIXTURES", &self.0).env("SVM_HOME", t.p(home));
+        out(c)
+    }
+}
+
+fn archive(sha: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
+    for (p, s) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(s.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, format!("skills-{sha}/{p}"), s.as_bytes()).unwrap();
+    }
+    b.into_inner().unwrap().finish().unwrap()
 }
 
 #[test]
 fn github_import_update_decline_and_conflict() {
     let t = T::new();
-    let w = Web::new();
-    let run = |cwd: &str, home: &str, a: &[&str]| {
-        let mut a = a.to_vec();
-        a.push("--json");
-        let mut c = t.cmd(cwd, &a);
-        c.env("SVM_TEST_BASE", &w.base).env("SVM_HOME", t.p(home));
-        out(c)
-    };
+    let w = Saved::new(&t);
+    let run = |cwd: &str, home: &str, a: &[&str]| w.run(&t, cwd, home, a);
     let md = |b: &str| format!("---\nname: backend\ndescription: d\nmetadata:\n  version: \"1.0\"\n---\n{b}");
     let other = "---\nname: other\ndescription: d\n---\nx";
     w.commit('a', &[("skills/backend/SKILL.md", &md(BODY)), ("skills/other/SKILL.md", other)]);
@@ -804,7 +1183,7 @@ fn github_import_update_decline_and_conflict() {
     let text = t.ok("a", &["render", "backend"])["data"]["instructions"].as_str().unwrap().to_owned();
     assert!(text.contains("line 1 local") && text.contains("line nine"));
     // Source disappears: saved versions still work offline.
-    w.files.lock().unwrap().clear();
+    w.clear();
     assert_eq!(run("a", "svm", &["check", "backend"]).0, 6);
     t.ok("a", &["restore", "--frozen", "--offline"]);
 
@@ -826,30 +1205,40 @@ fn github_import_update_decline_and_conflict() {
 #[test]
 fn https_text_and_bad_responses() {
     let t = T::new();
-    let w = Web::new();
-    let run = |a: &[&str]| {
-        let mut a = a.to_vec();
-        a.push("--json");
-        let mut c = t.cmd("a", &a);
-        c.env("SVM_TEST_BASE", &w.base);
-        out(c)
-    };
-    let url = |p: &str| format!("{}{p}", w.base);
-    w.set("/review.md", 200, "Content-Type: text/plain\r\n", "Check errors.");
-    let a = [&*url("/review.md"), "--description", "Use for reviews."];
-    let (c, v) = run(&["import", a[0], a[1], a[2]]);
+    let w = Saved::new(&t);
+    let run = |a: &[&str]| w.run(&t, "a", "svm", a);
+    let url = |p: &str| format!("https://example.org{p}");
+    let head = |status: u16, to: &str| serde_json::json!({"status": status, "location": to});
+    w.set(&url("/review.md"), serde_json::json!({"status": 200, "type": "text/plain"}), "Check errors.");
+    w.set(&url("/old"), head(302, "/review.md"), "");
+    let a = ["import", &url("/old"), "--description", "Use for reviews."];
+    let (c, v) = run(&a);
     assert_eq!(c, 4);
     let id = v["data"]["approve"].as_str().unwrap().to_owned();
-    assert_eq!(run(&["import", a[0], a[1], a[2], "--approve", &id]).0, 0);
-    w.set("/html", 200, "Content-Type: text/html\r\n", "<html>");
-    assert_eq!(run(&["import", &url("/html"), "--description", "d"]).0, 2);
-    w.set("/big", 200, "", vec![b'a'; 1024 * 1024 + 10]);
-    assert_eq!(run(&["import", &url("/big"), "--description", "d"]).0, 2);
-    w.set("/inside", 302, "Location: http://169.254.169.254/latest\r\n", "");
-    assert_eq!(run(&["import", &url("/inside"), "--description", "d"]).0, 2);
-    w.set("/loop", 302, "Location: /loop\r\n", "");
-    assert_eq!(run(&["import", &url("/loop"), "--description", "d"]).0, 6);
-    assert_eq!(run(&["import", &url("/none"), "--description", "d"]).0, 6);
+    assert_eq!(run(&[&a[..], &["--approve", &id]].concat()).0, 0);
+    let refused = |p: &str, code: i32, why: &str| {
+        let (c, v) = run(&["import", &url(p), "--description", "d"]);
+        assert!(c == code && v["message"].as_str().unwrap().contains(why), "{p}: {c} {v}");
+    };
+    w.set(&url("/html"), serde_json::json!({"status": 200, "type": "text/html"}), "<html>");
+    refused("/html", 2, "web page");
+    w.set(&url("/big"), head(200, ""), vec![b'a'; 1024 * 1024 + 10]);
+    refused("/big", 2, "larger than");
+    for (p, to, why) in [
+        ("/inside", "https://169.254.169.254/latest", "not a public address"),
+        ("/inside6", "https://[::1]/x", "not a public address"),
+        ("/plain", "http://example.org/review.md", "only https"),
+        ("/file", "file:///etc/passwd", "only https"),
+        ("/signed", "https://example.org/x?token=abc", "access token"),
+    ] {
+        w.set(&url(p), head(302, to), "");
+        refused(p, 2, why);
+    }
+    w.set(&url("/loop"), head(302, "/loop"), "");
+    refused("/loop", 6, "too many redirects");
+    w.set(&url("/down"), head(503, ""), "");
+    refused("/down", 6, "status 503");
+    refused("/none", 6, "status 404");
     let v = t.err("a", &["import", "https://user:hunter2@example.org/a.md"], 2);
     assert!(!v.to_string().contains("hunter2"));
     assert_eq!(t.ok("a", &["list"])["data"]["skills"].as_array().unwrap().len(), 1);
@@ -909,6 +1298,46 @@ fn plugin_matches_the_cli_and_cannot_write() {
     }
 }
 
+/// What the plugin says when it cannot answer, or when the answer has changed since it was observed.
+#[test]
+fn plugin_failures_are_explicit() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new();
+    t.two_versions();
+    t.init(&["a"]);
+    t.ok("a", &["use", "demo@v1"]);
+    t.apply("a");
+    t.ok("a", &["use", "demo@v2"]);
+    t.apply("a");
+    let ask = || mcp(&t, &[("svm_status", serde_json::json!({"project_root": t.p("a")}))])[0].clone();
+    // An observation counts only for the exact files it was made on.
+    let db = rusqlite::Connection::open(t.p("svm/catalog.sqlite")).unwrap();
+    db.execute("INSERT INTO observations SELECT project_id,adapter,name,digest,'Test client',1,'2026-01-01T00:00:00Z' FROM deployments", []).unwrap();
+    let seen = |v: &Value| v["structuredContent"]["data"]["skills"][0]["agents"][0].clone();
+    assert_eq!(seen(&ask())["observed"]["discovery"], "observed");
+    assert_eq!(seen(&ask())["last_change"]["kind"], "apply");
+    t.approve("a", &["rollback"]);
+    let v = seen(&ask());
+    assert_eq!((v["observed"]["discovery"].as_str(), v["observed"]["stale_observation_at"].is_string()), (Some("unverified"), true));
+    // After an agent rollback the plugin reports both versions, and what the next apply does.
+    assert_eq!((v["applied"]["version"].as_str(), v["pending"].as_str()), (Some("v1"), Some("apply v2")));
+    assert_eq!(v["last_change"]["kind"], "rollback");
+    assert_eq!(ask()["structuredContent"]["data"]["skills"][0]["selected"]["version"], "v2");
+    // Access denied
+    let file = t.p("svm/catalog.sqlite");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let v = ask();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!((v["isError"].as_bool(), v["structuredContent"]["result"].as_str()), (Some(true), Some("io_failure")));
+    // A catalog from an older or newer release is refused with a next step, and is not upgraded by a question.
+    db.pragma_update(None, "user_version", 99).unwrap();
+    assert_eq!(ask()["structuredContent"]["result"], "unsupported");
+    downgrade(&t);
+    let v = ask();
+    assert_eq!((v["isError"].as_bool(), v["structuredContent"]["next"].as_str()), (Some(true), Some("svm list")));
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+}
+
 // ---- R09 activity
 
 #[test]
@@ -938,6 +1367,108 @@ fn activity_is_opt_in_exact_and_clearable() {
     assert_eq!(t.ok("a", &["activity", "show"])["data"]["events"], serde_json::json!([]));
     t.ok("a", &["undo"]);
     t.ok("a", &["restore", "--frozen"]);
+}
+
+/// Two unrelated projects share a folder name; neither may see the other's history, before or after a move.
+#[test]
+fn activity_belongs_to_one_project() {
+    let t = T::new();
+    t.two_versions();
+    let (a, b) = ("company-a/backend", "company-b/backend");
+    for p in [a, b] {
+        fs::create_dir_all(t.p(p)).unwrap();
+    }
+    t.init(&[a, b]);
+    t.ok("a", &["activity", "enable"]);
+    t.ok(a, &["use", "demo@v1"]);
+    t.apply(a);
+    for v in ["demo@v2", "demo@v1", "demo@v2"] {
+        t.ok(b, &["use", v]);
+    }
+    // An event from before identities were recorded.
+    let db = rusqlite::Connection::open(t.p("svm/catalog.sqlite")).unwrap();
+    db.execute("INSERT INTO events(id,at,operation,skill,version,project,result,evidence) VALUES('old','2026-01-01T00:00:00Z','select','demo','v9','backend','success','')", []).unwrap();
+    let ids = || -> BTreeMap<String, String> {
+        let v = t.ok("a", &["projects"]);
+        v["data"]["projects"].as_array().unwrap().iter().map(|p| (p["root"].as_str().unwrap().to_owned(), p["id"].as_str().unwrap().to_owned())).collect()
+    };
+    let versions = |v: &Value| v["events"].as_array().unwrap().iter().map(|e| e["version"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    // The same answer from the CLI by ID, the CLI by folder, and the plugin.
+    let check = |p: &str, want: &[&str]| {
+        let root = t.p(p);
+        let root = root.to_str().unwrap();
+        let id = ids()[root].clone();
+        let by_id = t.ok("a", &["activity", "show", "--project", &id])["data"].clone();
+        assert_eq!(versions(&by_id), want, "{p}");
+        assert_eq!(t.ok("a", &["activity", "show", "--project", root])["data"], by_id);
+        assert_eq!(mcp(&t, &[("svm_activity", serde_json::json!({"project_root": root}))])[0]["structuredContent"]["data"], by_id);
+        by_id
+    };
+    let ev = check(a, &["v1", "v1"]);
+    assert_eq!((ev["events"][0]["agent"].as_str(), ev["events"][1]["agent"].as_str()), (None, Some(AGENT)));
+    check(b, &["v2", "v1", "v2"]);
+    let v = t.err("a", &["activity", "show", "--project", "backend"], 3);
+    assert_eq!(v["data"]["candidates"].as_array().unwrap().len(), 2);
+    t.err("a", &["activity", "show", "--project", "nothing"], 3);
+    assert_eq!(t.ok("a", &["activity", "show"])["data"]["events"].as_array().unwrap().len(), 6, "older events are kept");
+
+    let old = t.p(a);
+    fs::create_dir_all(t.p("moved")).unwrap();
+    fs::rename(&old, t.p("moved/backend")).unwrap();
+    t.ok("moved/backend", &["init", "--moved-from", old.to_str().unwrap()]);
+    check("moved/backend", &["v1", "v1"]);
+    check(b, &["v2", "v1", "v2"]);
+    // A new project at the old path starts with no history, and its first apply is counted.
+    fs::create_dir_all(&old).unwrap();
+    t.init(&[a]);
+    check(a, &[]);
+    t.ok(a, &["use", "demo@v2"]);
+    t.apply(a);
+    check(a, &["v2", "v2"]);
+    check("moved/backend", &["v1", "v1"]);
+
+    // Turning history off and clearing it leaves deployment recovery intact.
+    t.ok("moved/backend", &["use", "demo@v2"]);
+    t.apply("moved/backend");
+    t.ok("a", &["activity", "disable"]);
+    t.ok("a", &["activity", "clear"]);
+    t.approve("moved/backend", &["rollback"]);
+    assert!(t.exported("moved/backend", "demo").unwrap().contains("line 9"));
+    check("moved/backend", &[]);
+}
+
+/// An apply stopped at any point is counted once if it took effect, and not at all if it was reversed.
+#[test]
+fn an_interrupted_apply_is_counted_exactly() {
+    let t = T::new();
+    t.two_versions();
+    t.init(&["a"]);
+    t.ok("a", &["use", "demo@v1"]);
+    t.apply("a");
+    let (mut counted, mut reversed, mut completed) = (0, 0, 0);
+    for n in 1..60 {
+        let before = t.exported("a", "demo").unwrap();
+        t.ok("a", &["use", if before.contains("line 9") { "demo@v2" } else { "demo@v1" }]);
+        let id = t.ok("a", &["plan"])["data"]["plan_id"].as_str().unwrap().to_owned();
+        t.ok("a", &["activity", "enable"]);
+        let mut c = t.cmd("a", &["apply", "--plan", &id, "--json"]);
+        c.env("SVM_FAULT_AT", n.to_string());
+        let code = out(c).0;
+        t.ok("a", &["recover"]);
+        t.ok("a", &["activity", "disable"]);
+        if t.exported("a", "demo").unwrap() == before {
+            reversed += 1;
+        } else {
+            counted += 1;
+            completed += usize::from(code == 99);
+        }
+        assert_eq!(t.ok("a", &["activity", "show"])["data"]["events"].as_array().unwrap().len(), counted, "point {n}");
+        if code == 0 {
+            assert!(reversed > 2 && completed > 2, "{reversed} reversed, {completed} completed by recovery");
+            return;
+        }
+    }
+    panic!("the apply never completed");
 }
 
 // ---- several agents

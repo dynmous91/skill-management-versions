@@ -2,7 +2,9 @@ mod agent;
 mod bundle;
 mod commands;
 mod deploy;
+mod diagnostics;
 mod error;
+mod fault;
 mod import;
 mod mcp;
 mod observe;
@@ -346,6 +348,9 @@ pub enum Cmd {
         /// Back up and replace this export even though it was changed by hand
         #[arg(long, value_name = "NAME")]
         replace_drift: Vec<String>,
+        /// Write this export although the agent also finds the other copies listed in the plan
+        #[arg(long, value_name = "NAME")]
+        allow_conflict: Vec<String>,
     },
     /// Apply a reviewed plan
     Apply {
@@ -369,8 +374,17 @@ pub enum Cmd {
         preview: bool,
         #[arg(long, value_name = "NAME")]
         replace_drift: Vec<String>,
+        /// Write this export although the agent also finds the other copies listed in the preview
+        #[arg(long, value_name = "NAME")]
+        allow_conflict: Vec<String>,
         #[command(flatten)]
         ok: Approve,
+    },
+    /// List names that an agent could confuse with another skill
+    Conflicts {
+        /// codex or claude (default: both)
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// List applied generations
     Generations,
@@ -400,6 +414,21 @@ pub enum Cmd {
     },
     /// List registered projects and their exports
     Projects,
+    /// Follow a failed or interrupted operation to its recovery
+    ///
+    /// Successful operations are not recorded. Entries hold identifiers, codes and times only, and are deleted after 30
+    /// days or 500 rows.
+    Diagnostics {
+        /// Only this operation, as printed with the error
+        #[arg(long, value_name = "ID")]
+        operation: Option<String>,
+        /// Write the entries as JSON to a new file
+        #[arg(long, value_name = "FILE", conflicts_with = "clear")]
+        export: Option<PathBuf>,
+        /// Delete all entries; backups, locks and rollback history are unaffected
+        #[arg(long, conflicts_with = "operation")]
+        clear: bool,
+    },
     /// Optional local activity history (off by default)
     Activity {
         #[command(subcommand)]
@@ -426,6 +455,7 @@ pub enum ActivityCmd {
     Enable,
     Disable,
     Show {
+        /// Project ID or folder from svm projects, or a folder name that is not shared
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -507,7 +537,11 @@ fn main() {
         }
         Err(e) => {
             if json_out {
-                emit(&json!({"schema_version": 1, "operation": op, "result": e.code.name(), "message": e.msg, "data": e.data, "next": e.hint}).to_string());
+                emit(
+                    &json!({"schema_version": 1, "operation": op, "result": e.code.name(), "message": e.msg, "data": e.data, "next": e.hint,
+                    "operation_id": e.op})
+                    .to_string(),
+                );
             } else {
                 if let Some(p) = &e.preview {
                     emit(p.trim_end_matches('\n'));
@@ -515,6 +549,9 @@ fn main() {
                 eprintln!("error: {}", tree::clean(&e.msg));
                 if let Some(h) = &e.hint {
                     eprintln!("next: {h}");
+                }
+                if let Some(o) = &e.op {
+                    eprintln!("details: svm diagnostics --operation {o}");
                 }
             }
             e.code as i32

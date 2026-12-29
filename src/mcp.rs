@@ -65,7 +65,7 @@ fn call(home: &Path, name: &str, a: &Value) -> Res<Value> {
         "svm_status" => status::project_status(&store, &project()?, skill),
         "svm_activity" => {
             let alias = skill.map(|s| store.skill(s)).transpose()?.map(|s| s.alias);
-            status::activity(&store, Some(&project()?.alias), alias.as_deref(), None)
+            status::activity(&store, Some(&project()?.id), alias.as_deref(), None)
         }
         "svm_versions" => match skill {
             Some(k) => {

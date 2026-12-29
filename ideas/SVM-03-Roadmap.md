@@ -2,7 +2,7 @@
 
 **Review C · Draft 0.1 · 29 December 2026**  
 [Product analysis](SVM-01-Analysis.md) · [Proposed design](SVM-02-Design.md)  
-**Current position — built, awaiting review.** Zero of eleven development milestones approved. The CLI and plugin were built in one pass on 29 December 2026 at Ari's request, using D1–D8 as proposed. Claude Code was added as a second agent the same day, also at Ari's request. See the [README](../README.md) and the [test evidence](../docs/compatibility.md). Checkboxes and decisions are left for the reviewer.
+**Current position — built, awaiting review.** Zero of eleven development milestones approved. The CLI and plugin were built in one pass on 29 December 2026 at Ari's request, using D1–D8 as proposed. Claude Code was added as a second agent the same day, also at Ari's request. See the [README](../README.md) and the [test evidence](../docs/compatibility.md). D1–D8 were accepted on 29 December 2026. Checkboxes and milestone approvals are left for the reviewer. Follow-up work is tracked in the [stabilization backlog](SVM-04-Stabilization-Backlog.md); its results are in the [stabilization evidence](../docs/stabilization-evidence.md).
 
 ## How to review progress
 
@@ -16,14 +16,16 @@
 
 | ID | Choice for review | Decision | Change requested |
 |---|---|---|---|
-| D1 | Show selection, application, discovery and invocation separately | Pending | — |
-| D2 | Apply persistent edits to subsequent tasks and offer a temporary render | Pending | — |
-| D3 | Keep source snapshots immutable and track user and project edits separately | Pending | — |
-| D4 | Project-first writes, global defaults, explicit apply | Pending | — |
-| D5 | Stage untrusted inputs, support text first, quarantine unsupported bundles | Pending | — |
-| D6 | macOS pilot and a read-only Codex management plugin | Pending | — |
-| D7 | Keep usage data local and private, share inputs explicitly | Pending | — |
-| D8 | Import AI-written instructions now, defer AI generation features | Pending | — |
+| D1 | Show selection, application, discovery and invocation separately | Accepted | None |
+| D2 | Apply persistent edits to subsequent tasks and offer a temporary render | Accepted | None |
+| D3 | Keep source snapshots immutable and track user and project edits separately | Accepted | None |
+| D4 | Project-first writes, global defaults, explicit apply | Accepted | None |
+| D5 | Stage untrusted inputs, support text first, quarantine unsupported bundles | Accepted | None |
+| D6 | macOS pilot and a read-only Codex management plugin | Accepted | None. Claude Code was added later at Ari's request |
+| D7 | Keep usage data local and private, share inputs explicitly | Accepted | None |
+| D8 | Import AI-written instructions now, defer AI generation features | Accepted | None |
+
+Ari accepted D1–D8 as proposed on 29 December 2026, without giving separate reasons. The proposal's own reasoning is in the [analysis](SVM-01-Analysis.md). This does not approve any milestone or release.
 
 - [ ] **Review A** — objectives, first-release boundary, risks and success criteria reflect what you need.
 - [ ] **Review B** — the CLI examples, version rules, ownership boundaries and failure behavior make sense.
@@ -67,7 +69,7 @@ Use **Not started → In progress → Ready for review → Approved**. Use **Blo
 |---|---|---|
 | First version, second version and rollback | File digests, visible name, task result for each | Listed by Codex each time, digest restored. Fresh tasks returned the right word for each of two versions |
 | Same conversation versus new task | Note refresh conditions and limitations | New Codex tasks see the change. Existing Codex conversation not run. An open Claude session saw it |
-| Duplicate names | Selector result and collision policy | Both listed and not distinguishable. SVM warns in the plan |
+| Duplicate names | Selector result and collision policy | Both listed and not distinguishable. SVM warned in the plan; since 1.1.0 it blocks it |
 | Plugin access and denial | Valid project output or documented fallback | Valid project output. A missing binary is reported as a failed server |
 | Existing tool comparison | Specific capabilities to reuse or implement | Reuse the folder format. Edits, review and rollback stay in SVM |
 

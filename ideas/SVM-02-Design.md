@@ -1,5 +1,7 @@
 # SVM | Proposed system design
 
+> **Historical proposal**, written before development and kept as it was. The tool now exists: see the [README](../README.md) for how it works, and the [evidence and known deviations](../docs/stabilization-evidence.md).
+
 **Review B · Draft 0.1 · 29 December 2026**  
 Companion to [Product analysis](SVM-01-Analysis.md) and [Roadmap and review log](SVM-03-Roadmap.md). This is the original proposal. SVM has since been built; the [README](../README.md) describes the actual commands, and the [test evidence](../docs/compatibility.md) records where Codex behaved differently, such as the plugin layout. The confirmed sequence is a local CLI with a Codex plugin first, followed by other agents.
 

@@ -1,6 +1,8 @@
 //! Every write into a project goes through here: locked, journaled, verified and recoverable.
 use crate::agent::Agent;
+use crate::diagnostics::{self, Op as Operation};
 use crate::error::*;
+use crate::fault::{point as fault, space};
 use crate::project::*;
 use crate::resolve;
 use crate::store::*;
@@ -11,19 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// Lets tests stop the process at every persistent write. Absent from release builds.
-fn fault() {
-    #[cfg(debug_assertions)]
-    {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(1);
-        let n = N.fetch_add(1, Ordering::SeqCst);
-        if std::env::var("SVM_FAULT_AT").ok().and_then(|v| v.parse().ok()) == Some(n) {
-            std::process::exit(99);
-        }
-    }
-}
+use std::time::{Duration, Instant};
 
 // ---- locking and journals
 
@@ -72,9 +62,16 @@ fn save_journal(s: &Store, j: &Journal) -> Res<()> {
     let dir = s.home.join("transactions").join(&j.id);
     fs::create_dir_all(&dir)?;
     fault();
-    tree::write_atomic(&dir.join("journal.json"), &serde_json::to_vec_pretty(j)?)?;
+    if let Err(e) = tree::write_atomic(&journal_file(s, &j.id), &serde_json::to_vec_pretty(j)?) {
+        let _ = fs::remove_dir(&dir); // only succeeds when there is no earlier journal
+        return Err(e);
+    }
     fault();
     Ok(())
+}
+
+fn journal_file(s: &Store, id: &str) -> PathBuf {
+    s.home.join("transactions").join(id).join("journal.json")
 }
 
 fn finish(s: &Store, j: &Journal) -> Res<()> {
@@ -88,10 +85,57 @@ fn journals(s: &Store) -> Res<Vec<Journal>> {
     for e in fs::read_dir(s.home.join("transactions"))? {
         let p = e?.path().join("journal.json");
         if p.is_file() {
-            v.push(serde_json::from_slice(&fs::read(&p)?)?);
+            v.push(serde_json::from_slice(&fs::read(&p)?).map_err(|_| {
+                fail(Code::RecoveryRequired, format!("the record of an interrupted change is unreadable: {}", p.display()))
+                    .hint("keep that file, check the project's skill folders by hand, then move the file away")
+            })?);
         }
     }
     Ok(v)
+}
+
+/// Remove what is left of a change that stopped before its journal existed. Nothing was changed by it.
+/// A folder is only removed when empty, so a journal that another process has just written is safe.
+fn sweep(s: &Store) -> Res<()> {
+    for e in fs::read_dir(s.home.join("transactions"))?.flatten() {
+        if !e.path().join("journal.json").exists() {
+            for f in fs::read_dir(e.path()).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".tmp")) {
+                let _ = fs::remove_file(f.path());
+            }
+            let _ = fs::remove_dir(e.path());
+        }
+    }
+    Ok(())
+}
+
+pub fn pending_ids(s: &Store, pid: &str) -> Res<Vec<String>> {
+    Ok(journals(s)?.into_iter().filter(|j| j.project_id == pid).map(|j| j.id).collect())
+}
+
+pub fn any_pending(s: &Store) -> Res<bool> {
+    Ok(!journals(s)?.is_empty())
+}
+
+/// What a journal says about its operation, for diagnostics.
+fn describe(j: &Journal) -> Operation {
+    let mut o = Operation { id: j.id.clone(), operation: "selection.write".into(), project_id: j.project_id.clone(), ..Default::default() };
+    if let Work::Apply { ops, gen_kind, plan, .. } = &j.work {
+        o.operation = format!("skill.{gen_kind}");
+        o.agent = Some(j.agent);
+        o.plan_id = Some(plan.clone());
+        o.skills = ops.iter().map(|x| (x.alias.clone(), x.version.clone())).collect();
+    }
+    o
+}
+
+/// Save a failed operation and give the error its ID.
+fn failed(s: &Store, o: &Operation, e: Fail, took: Duration) -> Fail {
+    diagnostics::note_plan(s, o);
+    diagnostics::note(s, o, "change", "failed", Some(e.code), Some(took), None);
+    if let Some(r) = o.recovered {
+        diagnostics::note(s, o, "recovery", r, None, None, None);
+    }
+    Fail { op: Some(o.id.as_str().into()), ..e }
 }
 
 pub fn pending(s: &Store, pid: &str) -> Res<bool> {
@@ -116,6 +160,11 @@ fn current_text(p: &Path) -> Res<Option<String>> {
 
 /// Replace skills.toml and skills.lock together. Returns false when nothing changed.
 pub fn write_selection(s: &Store, p: &Project, manifest: &str, lock: &str) -> Res<bool> {
+    let (o, t) = (Operation { id: new_id("op"), operation: "selection.write".into(), project_id: p.id.clone(), ..Default::default() }, Instant::now());
+    write_files(s, p, manifest, lock, &o.id).map_err(|e| failed(s, &o, e, t.elapsed()))
+}
+
+fn write_files(s: &Store, p: &Project, manifest: &str, lock: &str, id: &str) -> Res<bool> {
     let _g = lock_project(s, &p.id)?;
     require_settled(s, &p.id)?;
     parse_manifest(manifest)?;
@@ -135,17 +184,37 @@ pub fn write_selection(s: &Store, p: &Project, manifest: &str, lock: &str) -> Re
         return Ok(false);
     }
     p.register(s)?;
+    space()?;
     s.db.execute("INSERT INTO selection_history(project_id,manifest,lock,created) VALUES(?1,?2,?3,?4)", params![p.id, p.manifest_text, p.lock_text, s.now()?])?;
-    let j = Journal { id: new_id("tx"), project_id: p.id.clone(), root: p.root.clone(), agent: Agent::default(), work: Work::Selection { files: changes } };
-    save_journal(s, &j)?;
-    recover_one(s, &j)?;
-    Ok(true)
+    let history = s.db.last_insert_rowid();
+    let j = Journal { id: id.into(), project_id: p.id.clone(), root: p.root.clone(), agent: Agent::default(), work: Work::Selection { files: changes } };
+    let r = save_journal(s, &j).and_then(|_| recover_one(s, &j));
+    let Err(e) = r else { return Ok(true) };
+    // Both files still have their old content: withdraw the change instead of leaving it half done.
+    let Work::Selection { files } = &j.work else { unreachable!() };
+    let untouched = files.iter().all(|f| current_text(&p.root.join(&f.name)).is_ok_and(|c| c == f.before));
+    if untouched && (!journal_file(s, id).exists() || finish(s, &j).is_ok()) {
+        let _ = s.db.execute("DELETE FROM selection_history WHERE id=?1", [history]);
+        return Err(Fail { msg: format!("the selection was not changed: {}", e.msg), ..e });
+    }
+    Err(unfinished("the selection change", e))
+}
+
+/// The journal is still there, so the change can be finished or reversed later.
+fn unfinished(what: &str, e: Fail) -> Fail {
+    let how = if e.hint.is_some() && e.code == Code::Io { " after freeing some disk space" } else { "" };
+    fail(Code::RecoveryRequired, format!("{what} could not be finished: {}", e.msg)).hint(format!("svm recover{how}"))
 }
 
 pub fn undo(s: &Store, p: &Project) -> Res<Project> {
     let row: Option<(String, String)> =
-        s.db.query_row("SELECT manifest,lock FROM selection_history WHERE project_id=?1 ORDER BY id DESC LIMIT 1", [&p.id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+        // An interrupted change can leave an entry equal to the current files; going "back" to that would do nothing.
+        s.db.query_row(
+            "SELECT manifest,lock FROM selection_history WHERE project_id=?1 AND NOT (manifest=?2 AND lock=?3) ORDER BY id DESC LIMIT 1",
+            [&p.id, &p.manifest_text, &p.lock_text],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     let (m, l) = row.ok_or_else(|| fail(Code::Unresolved, "no earlier selection is recorded for this project"))?;
     write_selection(s, p, &m, &l)?;
     Project::load(&p.root)
@@ -216,10 +285,63 @@ pub struct PlanOpts {
     /// Exports whose hand-made changes may be replaced after a backup.
     #[serde(default)]
     pub replace_drift: Vec<String>,
+    /// Exports that may be written although the agent finds another skill with that name. The plan ID covers the
+    /// exact copies found, so approving a plan accepts those and no others.
+    #[serde(default)]
+    pub allow_conflict: Vec<String>,
     #[serde(default)]
     pub uninstall: bool,
     #[serde(default)]
     pub rollback_to: Option<i64>,
+}
+
+/// Why a name is ambiguous for an agent.
+#[derive(Serialize, Clone, Debug)]
+pub struct Clash {
+    pub agent: Agent,
+    pub name: String,
+    /// "separate_copy", "unmanaged_target" or "managed_outputs".
+    pub kind: &'static str,
+    pub path: Option<PathBuf>,
+    /// Hash of the other SKILL.md, so a changed copy needs a new decision.
+    pub digest: Option<String>,
+    pub detail: String,
+    pub allowed: bool,
+}
+
+fn copies(p: &Project, a: Agent, name: &str, allowed: bool) -> Vec<Clash> {
+    let clash = |other: PathBuf| Clash {
+        agent: a,
+        name: name.into(),
+        kind: "separate_copy",
+        digest: fs::read(other.join("SKILL.md")).ok().map(|b| tree::sha(&b)),
+        detail: a.duplicate_warning(&p.root, name, &other),
+        path: Some(other),
+        allowed,
+    };
+    a.duplicates(&p.root, name).into_iter().map(clash).collect()
+}
+
+/// Every name clash for the current selection. Reads only.
+pub fn clashes(s: &Store, p: &Project, a: Agent) -> Res<Vec<Clash>> {
+    let owned = deployments(s, &p.id, a)?;
+    let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (alias, l) in p.lock.skills.iter().filter(|(_, l)| l.enabled) {
+        by_name.entry(&l.export_name).or_default().push(alias);
+    }
+    let mut out = vec![];
+    for (name, skills) in by_name {
+        let clash = |kind, path, detail| Clash { agent: a, name: name.into(), kind, path, digest: None, detail, allowed: false };
+        if skills.len() > 1 {
+            out.push(clash("managed_outputs", None, format!("{} both export \"{name}\"", skills.join(" and "))));
+        }
+        let target = skills_dir(&p.root, a).join(name);
+        if !owned.contains_key(name) && fs::symlink_metadata(&target).is_ok() {
+            out.push(clash("unmanaged_target", Some(target), format!("{}/{name} already exists and is not managed by svm", a.skills())));
+        }
+        out.extend(copies(p, a, name, false));
+    }
+    Ok(out)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -242,6 +364,7 @@ pub struct Plan {
     pub diff: String,
     /// What a rollback restores, what stays selected, and what the next apply would do.
     pub rollback: Option<Value>,
+    pub conflicts: Vec<Clash>,
     outputs: BTreeMap<String, Tree>,
     target: Option<(String, String)>,
 }
@@ -251,7 +374,7 @@ impl Plan {
         self.actions.iter().filter(|a| a.action != "unchanged")
     }
     pub fn data(&self) -> Value {
-        json!({"plan_id": self.id, "agent": self.agent, "adapter": self.agent.adapter(), "actions": self.actions, "blocked": self.blocked, "diff": self.diff, "rollback": self.rollback})
+        json!({"plan_id": self.id, "agent": self.agent, "adapter": self.agent.adapter(), "actions": self.actions, "blocked": self.blocked, "diff": self.diff, "rollback": self.rollback, "conflicts": self.conflicts})
     }
     pub fn text(&self) -> String {
         let mut s = String::new();
@@ -454,16 +577,28 @@ pub fn plan(s: &Store, p: &Project, o: &PlanOpts) -> Res<Plan> {
         let (alias, version) = want.map(|w| (w.1.clone(), w.2.clone())).unwrap_or_else(|| have.map(|h| (h.alias.clone(), h.version.clone())).unwrap());
         actions.push(Action { name, action, from, to, alias, version, path });
     }
-    for name in outputs.keys() {
-        for other in agent.duplicates(&p.root, name) {
-            warnings.push(agent.duplicate_warning(&p.root, name, &other));
+    let mut conflicts = vec![];
+    for (name, (_, alias, version)) in &outputs {
+        let allowed = o.allow_conflict.contains(name);
+        // Files that are already in place are reported; only writing new ones is held back.
+        let writes = actions.iter().any(|a| a.name == *name && ["create", "replace", "replace-drifted"].contains(&a.action));
+        for c in copies(p, agent, name, allowed) {
+            if writes && !allowed {
+                blocked.push(format!(
+                    "{}; use another name with svm use {alias}@{version} --as <name>, or accept exactly this with --allow-conflict {name}",
+                    c.detail
+                ));
+            } else {
+                warnings.push(c.detail.clone());
+            }
+            conflicts.push(c);
         }
     }
     if repo_root(&p.root).is_some() && actions.iter().any(|a| a.action == "create") {
         warnings.push(format!("this project is in Git; to keep generated files out of commits, ignore {0}/skills/<name>/ and {0}/.svm-txn/", agent.base()));
     }
     let body = json!({
-        "project": p.id, "adapter": agent.adapter(), "options": o, "actions": actions, "blocked": blocked,
+        "project": p.id, "adapter": agent.adapter(), "options": o, "actions": actions, "blocked": blocked, "conflicts": conflicts,
         "manifest": tree::sha(p.manifest_text.as_bytes()), "lock": tree::sha(p.lock_text.as_bytes()),
     });
     Ok(Plan {
@@ -473,6 +608,7 @@ pub fn plan(s: &Store, p: &Project, o: &PlanOpts) -> Res<Plan> {
         blocked,
         warnings,
         diff,
+        conflicts,
         rollback: o.rollback_to.map(|n| rollback_info(p, agent, n, &lock)),
         outputs: outputs.into_iter().map(|(k, v)| (k, v.0)).collect(),
         target,
@@ -489,17 +625,35 @@ pub fn save_plan(s: &Store, p: &Project, plan: &Plan, o: &PlanOpts) -> Res<()> {
 
 pub enum Applied {
     NoChange,
-    Generation(i64),
+    /// Generation number and operation ID.
+    Generation(i64, String),
 }
 
 pub fn apply(s: &Store, p: &Project, plan_id: &str) -> Res<(Applied, Plan)> {
+    let t = Instant::now();
+    let mut o = Operation { id: new_id("op"), operation: "skill.apply".into(), project_id: p.id.clone(), plan_id: Some(plan_id.into()), ..Default::default() };
+    let r = apply_plan(s, p, plan_id, &mut o);
+    r.map_err(|e| failed(s, &o, e, t.elapsed()))
+}
+
+fn apply_plan(s: &Store, p: &Project, plan_id: &str, op: &mut Operation) -> Res<(Applied, Plan)> {
     let _g = lock_project(s, &p.id)?;
     require_settled(s, &p.id)?;
     let row: Option<(String, Option<i64>)> =
         s.db.query_row("SELECT options,generation FROM plans WHERE id=?1 AND project_id=?2", [plan_id, &p.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let (opts, done) = row.ok_or_else(|| fail(Code::Unresolved, "no such plan for this project").hint("svm plan"))?;
     let o: PlanOpts = serde_json::from_str(&opts)?;
+    let gen_kind = if o.rollback_to.is_some() {
+        "rollback"
+    } else if o.uninstall {
+        "uninstall"
+    } else {
+        "apply"
+    };
+    op.agent = Some(o.agent);
+    op.operation = format!("skill.{gen_kind}");
     let pl = plan(s, p, &o)?;
+    op.skills = pl.changes().map(|a| (a.alias.clone(), a.version.clone())).collect();
     if done.is_some() && pl.changes().next().is_none() && pl.blocked.is_empty() {
         return Ok((Applied::NoChange, pl));
     }
@@ -514,17 +668,10 @@ pub fn apply(s: &Store, p: &Project, plan_id: &str) -> Res<(Applied, Plan)> {
     }
     // A generation records what was deployed. After a rollback that differs from the project's selection.
     let (manifest, lock) = pl.target.clone().unwrap_or_else(|| (p.manifest_text.clone(), p.lock_text.clone()));
-    let id = new_id("tx");
+    let id = op.id.clone();
     let ops: Vec<Op> =
         pl.changes().map(|a| Op { name: a.name.clone(), from: a.from.clone(), to: a.to.clone(), alias: a.alias.clone(), version: a.version.clone() }).collect();
     let n = last_generation(s, &p.id)? + 1;
-    let gen_kind = if o.rollback_to.is_some() {
-        "rollback"
-    } else if o.uninstall {
-        "uninstall"
-    } else {
-        "apply"
-    };
     let mut j = Journal {
         id: id.clone(),
         project_id: p.id.clone(),
@@ -550,15 +697,20 @@ pub fn apply(s: &Store, p: &Project, plan_id: &str) -> Res<(Applied, Plan)> {
     });
     if let Err(e) = r {
         return Err(match recover_one(s, &j) {
-            Ok(_) => fail(e.code, format!("apply failed and the previous files were restored: {}", e.msg)),
-            Err(r) => fail(Code::RecoveryRequired, format!("apply failed: {}; automatic recovery stopped: {}", e.msg, r.msg)).hint("svm recover"),
+            Ok("previous files restored") => {
+                op.recovered = Some("restored");
+                Fail { msg: format!("apply failed and the previous files were restored: {}", e.msg), ..e }
+            }
+            Ok(_) => {
+                op.recovered = Some("completed");
+                Fail { msg: format!("the files were applied and recorded, but an error was reported on the way: {}", e.msg), ..e }
+            }
+            Err(r) if r.code == Code::RecoveryRequired => Fail { msg: format!("apply failed: {}; {}", e.msg, r.msg), ..r },
+            Err(r) => unfinished("the apply", r),
         });
     }
-    recover_one(s, &j)?;
-    for op in &ops {
-        s.record(&format!("{}-{n}-{}", p.id, op.name), gen_kind, Some(&op.alias), Some(&op.version), Some(&p.alias), "verified files")?;
-    }
-    Ok((Applied::Generation(n), pl))
+    recover_one(s, &j).map_err(|e| if e.code == Code::RecoveryRequired { e } else { unfinished("the files are in place, but the change", e) })?;
+    Ok((Applied::Generation(n, id), pl))
 }
 
 fn swap(root: &Path, a: Agent, id: &str, ops: &[Op], outputs: &BTreeMap<String, Tree>) -> Res<()> {
@@ -687,6 +839,7 @@ fn clear_txn(txn: &Path) -> Res<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn record(s: &Store, j: &Journal, ops: &[Op], n: i64, kind: &str, manifest: &str, lock: &str, plan: &str) -> Res<()> {
+    space()?;
     let now = s.now()?;
     let tx = s.db.unchecked_transaction()?;
     for op in ops {
@@ -703,15 +856,52 @@ fn record(s: &Store, j: &Journal, ops: &[Op], n: i64, kind: &str, manifest: &str
         params![j.project_id, n, kind, manifest, lock, plan, now, j.agent.adapter()],
     )?;
     tx.execute("UPDATE plans SET generation=?1 WHERE id=?2", params![n, plan])?;
+    // Part of the same transaction, so a recovered apply is counted once and a reversed one never.
+    let folder = j.root.file_name().map_or("project".into(), |n| tree::clean(&n.to_string_lossy()));
+    for op in ops {
+        s.record(&Event {
+            id: format!("{}-{}", j.id, op.name),
+            op: kind,
+            skill: &op.alias,
+            version: &op.version,
+            project_id: &j.project_id,
+            project: &folder,
+            agent: Some(j.agent),
+            evidence: "verified files",
+        })?;
+    }
     tx.commit()?;
     Ok(())
 }
 
-pub fn recover(s: &Store) -> Res<Vec<(PathBuf, &'static str)>> {
-    let mut out = vec![];
+/// Settle every interrupted change. One that has to stop does not hold up the others.
+pub fn recover(s: &Store) -> Res<Vec<(PathBuf, String, &'static str)>> {
+    sweep(s)?;
+    let (mut out, mut stop) = (vec![], None);
     for j in journals(s)? {
         let _g = lock_project(s, &j.project_id)?;
-        out.push((j.root.clone(), recover_one(s, &j)?));
+        let file = journal_file(s, &j.id);
+        // Another process may have settled it before this one got the lock.
+        let Ok(m) = fs::metadata(&file) else { continue };
+        let (o, t) = (describe(&j), Instant::now());
+        let known = !diagnostics::list(s, Some(&o.id))?.is_empty();
+        if !known {
+            let secs = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            let at: String = s.db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ',?1,'unixepoch')", [secs], |r| r.get(0))?;
+            diagnostics::note_plan(s, &o);
+            diagnostics::note(s, &o, "change", "interrupted", None, None, Some(&at));
+        }
+        match recover_one(s, &j) {
+            Ok(what) => {
+                let status = if what == "previous files restored" { "restored" } else { "completed" };
+                diagnostics::note(s, &o, "recovery", status, None, Some(t.elapsed()), None);
+                out.push((j.root.clone(), j.id.clone(), what));
+            }
+            Err(e) => {
+                diagnostics::note(s, &o, "recovery", "stopped", Some(e.code), Some(t.elapsed()), None);
+                stop = stop.or(Some(Fail { op: Some(j.id.as_str().into()), ..e }));
+            }
+        }
     }
-    Ok(out)
+    stop.map_or(Ok(out), Err)
 }

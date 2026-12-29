@@ -138,6 +138,7 @@ pub fn write_dir(root: &Path, t: &Tree) -> Res<()> {
     fs::create_dir_all(root)?;
     for (p, b) in t {
         let f = root.join(p);
+        crate::fault::space()?;
         fs::create_dir_all(f.parent().unwrap())?;
         let mut h = fs::OpenOptions::new().write(true).create_new(true).open(&f)?;
         h.write_all(b)?;
@@ -151,6 +152,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Res<()> {
     let dir = path.parent().unwrap();
     let tmp = dir.join(format!(".svm-{}.tmp", uuid::Uuid::new_v4().simple()));
     let r = (|| {
+        crate::fault::space()?;
         let mut h = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         h.write_all(bytes)?;
         h.sync_all()?;

@@ -1,5 +1,7 @@
 # Compatibility and test evidence
 
+This records the v1.0.0 baseline. Results for the 1.1.0 candidate are in [stabilization-evidence.md](stabilization-evidence.md). Where they differ, the newer document applies: duplicate names now block a plan instead of causing a warning, and Claude Code matches a skill by its declared name as well as its folder.
+
 Recorded 29 December 2026 on macOS 26.5.2, arm64, Rust 1.89.0. The Codex client was codex-cli 0.180.0-alpha.5.1, the copy inside ChatGPT.app 26.1218.102019. The Claude client was Claude Code 2.1.358, from the Claude desktop app. Both clients ran with empty profiles and disposable projects; no account was used and no model was called, except in the live model checks below.
 
 ## M01 findings
