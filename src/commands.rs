@@ -182,7 +182,7 @@ pub fn run(ctx: &Ctx, root: Option<&Path>, cmd: Cmd) -> Res<Out> {
         Cmd::Undo => {
             let p = deploy::undo(s, &project()?)?;
             Ok(Out {
-                text: "Restored the previous selection. Applied files are unchanged.".into(),
+                text: "Restored the previous selection, which every agent here shares. Applied files are unchanged.".into(),
                 project: Some(p.summary()),
                 next: Some("svm plan".into()),
                 data: json!({}),
@@ -821,7 +821,7 @@ fn capture(ctx: &Ctx, p: Project, skill: &str, agent: Agent) -> Res<Out> {
             Code::Conflict,
             format!("the applied copy is {}, but {} is selected; its changes belong to the applied version", dep.version, l.version),
         )
-        .hint("svm undo returns to the earlier selection"));
+        .hint(format!("svm use {}@{} --project selects the applied version for every agent", k.alias, dep.version)));
     }
     if s.draft(&k.id, "project", Some(&p.id))?.is_some() {
         return Err(fail(Code::Conflict, "a project draft is already open").hint(format!("svm save {0} --project, or svm cancel {0} --project", k.alias)));
@@ -909,8 +909,10 @@ fn apply(s: &Store, p: &Project, id: &str) -> Res<Out> {
         }
         Applied::Generation(n) => Out {
             text: format!(
-                "Applied as generation {n} and verified on disk.\n{}Start a new {} task to use the new instructions.",
+                "{} as generation {n} and verified on disk.\n{}{}Start a new {} task to use the new instructions.",
+                if pl.rollback.is_some() { "Rolled back" } else { "Applied" },
                 pl.actions.iter().map(|a| format!("{:<17} {}\n", a.action, a.path)).collect::<String>(),
+                pl.rollback.as_ref().map(deploy::rollback_text).unwrap_or_default(),
                 pl.agent.title()
             ),
             data: json!({"changed": true, "generation": n, "plan": pl.data()}),

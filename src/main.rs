@@ -265,7 +265,10 @@ pub enum Cmd {
         #[command(flatten)]
         ok: Approve,
     },
-    /// Return to the previous selection (repeat to redo)
+    /// Return to the previous selection, shared by every agent here (repeat to redo)
+    ///
+    /// Changes skills.toml and skills.lock only. Applied files stay as they are until the next apply.
+    /// To put one agent's files back without changing the selection, use svm rollback.
     Undo,
     /// Verify that this project's lock can be reproduced exactly
     Restore {
@@ -349,7 +352,10 @@ pub enum Cmd {
         #[arg(long)]
         plan: String,
     },
-    /// Return to the previously applied generation
+    /// Put one agent's files back to an earlier generation; the selection stays
+    ///
+    /// Changes only that agent's applied copy. skills.toml, skills.lock and other agents are untouched, so the
+    /// next apply for this agent installs the selected version again. To change the selection, use svm undo or svm use.
     Rollback {
         /// codex or claude (default: the only agent used here, or your configured default)
         #[arg(long)]

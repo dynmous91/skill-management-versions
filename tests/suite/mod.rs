@@ -414,7 +414,8 @@ fn apply_rollback_disable_and_uninstall() {
     let id = t.err("a", &["rollback"], 4)["data"]["approve"].as_str().unwrap().to_owned();
     t.ok("a", &["rollback", "--approve", &id]);
     assert_eq!(t.exported("a", "demo").unwrap(), v1);
-    assert_eq!(t.status("a", "demo")["selected"]["version"], "v1");
+    let s = t.status("a", "demo");
+    assert_eq!((s["selected"]["version"].as_str(), s["agents"][0]["pending"].as_str()), (Some("v2"), Some("apply v2")), "a rollback keeps the selection");
     t.ok("a", &["disable", "demo"]);
     t.apply("a");
     assert!(t.exported("a", "demo").is_none());
@@ -509,7 +510,7 @@ fn every_interruption_recovers() {
     panic!("the operation never completed");
 }
 
-/// Rolling back from {demo v2, other} to {demo v1} covers a selection write, a replace and a removal.
+/// Rolling back from {demo v2, other} to {demo v1} covers a replace and a removal. The selection must never move.
 fn interrupted(n: usize) -> bool {
     let t = T::new();
     t.two_versions();
@@ -526,11 +527,14 @@ fn interrupted(n: usize) -> bool {
     t.apply("a");
     let new = snapshot(&t.p("a"));
     let id = t.err("a", &["rollback"], 4)["data"]["approve"].as_str().unwrap().to_owned();
+    let skills = |m: &BTreeMap<PathBuf, Vec<u8>>| {
+        m.iter().filter(|(p, _)| p.to_string_lossy().contains(&format!("/{BASE}/"))).map(|(p, b)| (p.clone(), b.clone())).collect::<BTreeMap<_, _>>()
+    };
     let mut c = t.cmd("a", &["rollback", "--approve", &id, "--json"]);
     c.env("SVM_FAULT_AT", n.to_string());
     let (code, _) = out(c);
     if code == 0 {
-        assert_eq!(snapshot(&t.p("a")), old);
+        assert_eq!(skills(&snapshot(&t.p("a"))), skills(&old));
         return false;
     }
     assert_eq!(code, 99);
@@ -539,20 +543,43 @@ fn interrupted(n: usize) -> bool {
         t.err("a", &["use", "demo@v2"], 8);
     }
     t.ok("a", &["recover"]);
-    let skills = |m: &BTreeMap<PathBuf, Vec<u8>>| {
-        m.iter().filter(|(p, _)| p.to_string_lossy().contains(&format!("/{BASE}/"))).map(|(p, b)| (p.clone(), b.clone())).collect::<BTreeMap<_, _>>()
-    };
     let now = snapshot(&t.p("a"));
     assert!(skills(&now) == skills(&old) || skills(&now) == skills(&new), "point {n}: mixed generation {:?}", now.keys());
     for f in ["a/skills.toml", "a/skills.lock"] {
         let p = t.p(f);
-        assert!(now[&p] == old[&p] || now[&p] == new[&p], "point {n}: {f}");
+        assert!(now[&p] == new[&p], "point {n}: {f} moved during an agent rollback");
     }
     t.ok("a", &["current"]);
     t.apply("a");
     t.ok("a", &["restore", "--frozen", "--offline"]);
     assert_eq!(t.ok("a", &["recover"])["data"]["recovered"], serde_json::json!([]));
     true
+}
+
+/// The same for a selection change on its own.
+#[test]
+fn an_interrupted_undo_recovers() {
+    for n in 1..30 {
+        let t = T::new();
+        t.two_versions();
+        t.init(&["a"]);
+        t.ok("a", &["use", "demo@v1"]);
+        let old = snapshot(&t.p("a"));
+        t.ok("a", &["use", "demo@v2"]);
+        let new = snapshot(&t.p("a"));
+        let mut c = t.cmd("a", &["undo", "--json"]);
+        c.env("SVM_FAULT_AT", n.to_string());
+        let code = out(c).0;
+        t.ok("a", &["recover"]);
+        let now = snapshot(&t.p("a"));
+        if code == 0 {
+            assert!(n > 4 && now == old);
+            return;
+        }
+        assert!(now == old || now == new, "point {n}");
+        t.ok("a", &["restore", "--frozen"]);
+    }
+    panic!("undo never completed");
 }
 
 #[test]
@@ -974,4 +1001,73 @@ fn commands_that_run_on_load_are_refused_for_claude() {
     fs::write(&h, "---\nname: h\ndescription: d\nhooks:\n  Stop: []\n---\nx\n").unwrap();
     t.err("a", &["import", h.to_str().unwrap()], 7);
     t.approve("a", &["import", h.to_str().unwrap(), "--instructions-only"]);
+}
+
+/// Rolling back one agent never changes what the project, or the other agent, intends. Checked in both orders.
+#[test]
+fn rollback_is_isolated_by_agent() {
+    let other = if AGENT == "claude" { "codex" } else { "claude" };
+    for (first, second) in [(AGENT, other), (other, AGENT)] {
+        let t = T::new();
+        let apply = |a: &str| {
+            let id = t.ok("a", &["plan", "--agent", a])["data"]["plan_id"].as_str().unwrap().to_owned();
+            t.ok("a", &["apply", "--plan", &id]);
+        };
+        let files = || (fs::read(t.p("a/skills.toml")).unwrap(), fs::read(t.p("a/skills.lock")).unwrap());
+        // Applied version and pending work for (first, second), plus the shared selection.
+        let state = || {
+            let s = t.status("a", "demo");
+            let of = |a: &str| {
+                let x = s["agents"].as_array().unwrap().iter().find(|x| x["agent"] == a).unwrap().clone();
+                format!("{} {}", x["applied"]["version"].as_str().unwrap(), x["pending"].as_str().unwrap())
+            };
+            (of(first), of(second), s["selected"]["version"].as_str().unwrap().to_owned())
+        };
+        let want = |a: &str, b: &str| (a.to_owned(), b.to_owned(), "v2".to_owned());
+        t.two_versions();
+        t.init(&["a"]);
+        t.ok("a", &["use", "demo@v1"]);
+        t.err("a", &["rollback", "--agent", first], 3); // no history yet
+        apply(first);
+        t.err("a", &["rollback", "--agent", first], 3); // nothing before the first apply
+        apply(second);
+        t.ok("a", &["use", "demo@v2"]);
+        apply(first);
+        apply(second);
+        assert_eq!(state(), want("v2 nothing", "v2 nothing"));
+        let intent = files();
+        let plan_of = |a: &str| t.ok("a", &["plan", "--agent", a])["data"].clone();
+        let theirs = plan_of(second);
+
+        let v = t.ok("a", &["rollback", "--agent", first, "--preview"])["data"]["rollback"].clone();
+        assert_eq!((v["agent"].as_str(), v["selection_changed"].as_bool()), (Some(first), Some(false)));
+        assert_eq!((v["restores"][0]["version"].as_str(), v["selected"][0]["version"].as_str()), (Some("v1"), Some("v2")));
+        assert_eq!(v["next_apply"], serde_json::json!(["apply demo@v2"]));
+        let id = t.err("a", &["rollback", "--agent", first], 4)["data"]["approve"].as_str().unwrap().to_owned();
+        let r = t.ok("a", &["rollback", "--agent", first, "--approve", &id]);
+        assert_eq!(r["data"]["plan"]["rollback"], v);
+        assert_eq!((state(), files() == intent), (want("v1 apply v2", "v2 nothing"), true));
+        assert_eq!(plan_of(second), theirs, "the other agent's plan is unchanged");
+        // Repeating the same approval must not move anything again.
+        t.err("a", &["rollback", "--agent", first, "--approve", &id], 5);
+        assert_eq!(state(), want("v1 apply v2", "v2 nothing"));
+
+        t.approve("a", &["rollback", "--agent", second]);
+        assert_eq!((state(), files() == intent), (want("v1 apply v2", "v1 apply v2"), true));
+        apply(first);
+        assert_eq!((state(), files() == intent), (want("v2 nothing", "v1 apply v2"), true));
+
+        // A hand edit blocks the rollback until it is explicitly replaced, and a backup is kept.
+        let f = t.p("a").join(if first == "claude" { ".claude" } else { ".agents" }).join("skills/demo/SKILL.md");
+        fs::write(&f, "scrap").unwrap();
+        t.err("a", &["rollback", "--agent", first], 5);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "scrap");
+        t.approve("a", &["rollback", "--agent", first, "--replace-drift", "demo"]);
+        assert!(snapshot(&t.p("svm/backups")).values().any(|b| b == b"scrap"));
+        assert_eq!((state(), files() == intent), (want("v1 apply v2", "v1 apply v2"), true));
+        // Changing the shared selection is a separate, explicit step.
+        t.ok("a", &["undo"]);
+        assert_eq!(t.status("a", "demo")["selected"]["version"], "v1");
+        assert!(files() != intent);
+    }
 }

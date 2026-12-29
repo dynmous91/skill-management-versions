@@ -117,10 +117,6 @@ fn current_text(p: &Path) -> Res<Option<String>> {
 /// Replace skills.toml and skills.lock together. Returns false when nothing changed.
 pub fn write_selection(s: &Store, p: &Project, manifest: &str, lock: &str) -> Res<bool> {
     let _g = lock_project(s, &p.id)?;
-    write_selection_locked(s, p, manifest, lock)
-}
-
-fn write_selection_locked(s: &Store, p: &Project, manifest: &str, lock: &str) -> Res<bool> {
     require_settled(s, &p.id)?;
     parse_manifest(manifest)?;
     parse_lock(lock)?;
@@ -244,6 +240,8 @@ pub struct Plan {
     pub blocked: Vec<String>,
     pub warnings: Vec<String>,
     pub diff: String,
+    /// What a rollback restores, what stays selected, and what the next apply would do.
+    pub rollback: Option<Value>,
     outputs: BTreeMap<String, Tree>,
     target: Option<(String, String)>,
 }
@@ -253,7 +251,7 @@ impl Plan {
         self.actions.iter().filter(|a| a.action != "unchanged")
     }
     pub fn data(&self) -> Value {
-        json!({"plan_id": self.id, "agent": self.agent, "adapter": self.agent.adapter(), "actions": self.actions, "blocked": self.blocked, "diff": self.diff})
+        json!({"plan_id": self.id, "agent": self.agent, "adapter": self.agent.adapter(), "actions": self.actions, "blocked": self.blocked, "diff": self.diff, "rollback": self.rollback})
     }
     pub fn text(&self) -> String {
         let mut s = String::new();
@@ -264,6 +262,9 @@ impl Plan {
         if self.actions.is_empty() {
             s.push_str("No managed skills.\n");
         }
+        if let Some(r) = &self.rollback {
+            s.push_str(&rollback_text(r));
+        }
         for b in &self.blocked {
             s.push_str(&format!("BLOCKED  {b}\n"));
         }
@@ -273,6 +274,47 @@ impl Plan {
         }
         s
     }
+}
+
+/// One agent's files go back; skills.toml and skills.lock stay as they are.
+fn rollback_info(p: &Project, a: Agent, n: i64, restored: &Lock) -> Value {
+    type Exports<'a> = BTreeMap<&'a str, (&'a String, &'a Locked)>;
+    fn exports(l: &Lock) -> Exports<'_> {
+        l.skills.iter().filter(|(_, l)| l.enabled).map(|(a, l)| (l.export_name.as_str(), (a, l))).collect()
+    }
+    let list = |e: &Exports| e.iter().map(|(n, (a, l))| json!({"name": n, "skill": a, "version": l.version})).collect::<Vec<_>>();
+    let (old, selected) = (exports(restored), exports(&p.lock));
+    let mut next = vec![];
+    for (name, (alias, l)) in &selected {
+        if old.get(name).is_none_or(|(_, o)| o.output_digest != l.output_digest) {
+            next.push(format!("apply {alias}@{}", l.version));
+        }
+    }
+    next.extend(old.iter().filter(|(n, _)| !selected.contains_key(*n)).map(|(_, (alias, l))| format!("remove {alias}@{}", l.version)));
+    json!({"agent": a, "generation": n, "restores": list(&old), "selected": list(&selected), "selection_changed": false,
+        "lock_is_stale": !p.stale().is_empty(), "next_apply": next})
+}
+
+pub fn rollback_text(r: &Value) -> String {
+    let list = |k: &str| {
+        let v: Vec<_> =
+            r[k].as_array().into_iter().flatten().map(|x| format!("{}@{}", x["skill"].as_str().unwrap_or(""), x["version"].as_str().unwrap_or(""))).collect();
+        if v.is_empty() {
+            "no skills".to_owned()
+        } else {
+            v.join(", ")
+        }
+    };
+    let next: Vec<_> = r["next_apply"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let agent = r["agent"].as_str().and_then(|a| Agent::parse(a).ok()).map_or("?", Agent::title);
+    format!(
+        "\nRestores      {agent} to generation {}: {}\nSelection     unchanged: {}\nNext apply    {}{}\nOther agents  unchanged\n",
+        r["generation"],
+        list("restores"),
+        list("selected"),
+        if next.is_empty() { "nothing".to_owned() } else { format!("would {}", next.join(", ")) },
+        if r["lock_is_stale"] == true { " (after svm lock)" } else { "" },
+    )
 }
 
 fn generation(s: &Store, pid: &str, a: Agent, n: i64) -> Res<(String, String)> {
@@ -431,6 +473,7 @@ pub fn plan(s: &Store, p: &Project, o: &PlanOpts) -> Res<Plan> {
         blocked,
         warnings,
         diff,
+        rollback: o.rollback_to.map(|n| rollback_info(p, agent, n, &lock)),
         outputs: outputs.into_iter().map(|(k, v)| (k, v.0)).collect(),
         target,
     })
@@ -466,13 +509,11 @@ pub fn apply(s: &Store, p: &Project, plan_id: &str) -> Res<(Applied, Plan)> {
     if !pl.blocked.is_empty() {
         return Err(fail(Code::Conflict, format!("this plan is blocked:\n  {}", pl.blocked.join("\n  "))));
     }
-    if pl.changes().next().is_none() && o.rollback_to.is_none() {
+    if pl.changes().next().is_none() {
         return Ok((Applied::NoChange, pl));
     }
+    // A generation records what was deployed. After a rollback that differs from the project's selection.
     let (manifest, lock) = pl.target.clone().unwrap_or_else(|| (p.manifest_text.clone(), p.lock_text.clone()));
-    if pl.target.is_some() {
-        write_selection_locked(s, p, &manifest, &lock)?;
-    }
     let id = new_id("tx");
     let ops: Vec<Op> =
         pl.changes().map(|a| Op { name: a.name.clone(), from: a.from.clone(), to: a.to.clone(), alias: a.alias.clone(), version: a.version.clone() }).collect();
